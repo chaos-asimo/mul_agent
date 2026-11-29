@@ -185,12 +185,18 @@ def parse_zip(data: bytes, fallback_name: str = "未命名技能") -> Dict[str, 
         return result
 
 
-def parse_bytes(data: bytes, filename: str = "", fallback_name: str = "未命名技能") -> Dict[str, Any]:
-    """统一入口：字节流自动判定 zip / markdown。返回结构含 scripts/references（md 时为空）。"""
+def parse_bytes(data: bytes, filename: str = "", fallback_name: str = "未命名技能",
+                max_size: int = None) -> Dict[str, Any]:
+    """统一入口：字节流自动判定 zip / markdown。返回结构含 scripts/references（md 时为空）。
+
+    max_size 可指定上限（管理员场景放宽），默认使用模块 MAX_SIZE。
+    """
     try:
-        if len(data) > MAX_SIZE:
+        _limit = max_size or MAX_SIZE
+        if len(data) > _limit:
             return {"name": fallback_name, "description": "", "body": "", "scripts": {},
-                    "references": {}, "source": "skillmd", "error": "文件过大（>5MB）"}
+                    "references": {}, "source": "skillmd",
+                    "error": f"文件过大（>{_limit // (1024 * 1024)}MB）"}
         if _is_zip_bytes(data):
             return parse_zip(data, fallback_name=fallback_name)
         text = data.decode("utf-8", errors="replace")

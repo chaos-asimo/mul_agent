@@ -6,8 +6,25 @@ from datetime import datetime
 
 from lobster_mu.paths import uploads_dir, gen_filename
 
-# 10MB 上传限制
+# 上传大小限制：普通用户 10MB，管理员 100MB
 MAX_UPLOAD_SIZE = 10 * 1024 * 1024
+ADMIN_MAX_UPLOAD_SIZE = 100 * 1024 * 1024
+
+
+def max_upload_size(user=None) -> int:
+    """按角色返回上传大小上限：管理员 100MB，其他 10MB。"""
+    try:
+        if user and user.get("role") == "admin":
+            return ADMIN_MAX_UPLOAD_SIZE
+    except Exception:
+        pass
+    return MAX_UPLOAD_SIZE
+
+
+def upload_limit_message(user=None) -> str:
+    """返回超限提示文案（按角色显示对应上限）。"""
+    mb = max_upload_size(user) // (1024 * 1024)
+    return f"文件超过{mb}MB限制"
 
 # 按扩展名分类：返回用于模型的简短说明文本（文件本身已落盘，不在此做二次处理）
 _IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tiff", ".tif", ".svg", ".heic"}

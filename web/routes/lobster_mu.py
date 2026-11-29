@@ -1322,8 +1322,9 @@ async def mu_upload(files: List[UploadFile] = File(...), user: dict = Depends(ch
     for file in files:
         try:
             content = await file.read()
-            if len(content) > upload_service.MAX_UPLOAD_SIZE:
-                results.append({"success": False, "filename": file.filename, "error": "文件超过10MB限制"})
+            if len(content) > upload_service.max_upload_size(user):
+                results.append({"success": False, "filename": file.filename,
+                                "error": upload_service.upload_limit_message(user)})
                 continue
             info = upload_service.save_upload(user["id"], file.filename, content)
             file_id = file_store.add(user["id"], file.filename, info["path"], info["size"], info["content"])
@@ -1531,8 +1532,8 @@ async def mu_files_to_knowledge(file_id: int, user: dict = Depends(check_user_ra
 async def mu_upload_text(file: UploadFile = File(...), user: dict = Depends(check_user_rate)):
     try:
         content = await file.read()
-        if len(content) > upload_service.MAX_UPLOAD_SIZE:
-            return {"success": False, "error": "文件超过10MB限制"}
+        if len(content) > upload_service.max_upload_size(user):
+            return {"success": False, "error": upload_service.upload_limit_message(user)}
         return upload_service.save_upload_text(user["id"], file.filename, content)
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -1826,7 +1827,10 @@ async def mu_skill_import_upload(
         data = await file.read()
     except Exception as e:
         return {"success": False, "error": f"读取文件失败: {e}"}
-    parsed = skill_importer.parse_bytes(data, filename=file.filename or "")
+    limit = upload_service.max_upload_size(user)
+    if len(data) > limit:
+        return {"success": False, "error": upload_service.upload_limit_message(user)}
+    parsed = skill_importer.parse_bytes(data, filename=file.filename or "", max_size=limit)
     if parsed.get("error"):
         return {"success": False, "error": parsed["error"]}
     if not confirm:
@@ -2643,6 +2647,10 @@ async def mu_knowledge_upload(files: List[UploadFile] = File(...),
     for file in files:
         try:
             content = await file.read()
+            if len(content) > upload_service.max_upload_size(user):
+                results.append({"success": False, "filename": file.filename,
+                                "error": upload_service.upload_limit_message(user)})
+                continue
             ext = os.path.splitext(file.filename or "")[1][:16].lower()
             file_path = os.path.join(uploads_dir(user["id"]), gen_filename(file.filename))
             with open(file_path, "wb") as f:
