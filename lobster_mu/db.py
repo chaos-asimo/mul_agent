@@ -62,7 +62,9 @@ DDL = [
         session_id   TEXT,
         weight       REAL DEFAULT 1.0,
         access_count INTEGER DEFAULT 0,
-        timestamp    TEXT NOT NULL
+        timestamp    TEXT NOT NULL,
+        created_at   TEXT,
+        content_hash TEXT
     )""",
     "CREATE INDEX IF NOT EXISTS idx_mu_mem_user ON mu_memories(user_id, type)",
     # 脚本
@@ -260,18 +262,23 @@ DDL = [
         UNIQUE(session_id)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_mu_summary_user ON mu_session_summaries(user_id, session_id)",
-    # 接口访问日志（记录所有 /api/lobster-mu 请求，仅管理员可查）
+    # 接口访问日志（记录 HTTP 请求，静态资源与高频探针除外；仅管理员可查）
     """CREATE TABLE IF NOT EXISTS mu_api_access_logs (
-        id          INTEGER PRIMARY KEY AUTOINCREMENT,
-        method      TEXT NOT NULL,
-        path        TEXT NOT NULL,
-        status      INTEGER NOT NULL,
-        duration_ms INTEGER DEFAULT 0,
-        ip          TEXT DEFAULT '',
-        username    TEXT DEFAULT '',
-        user_id     INTEGER DEFAULT 0,
-        auth_type   TEXT DEFAULT '',
-        created_at  TEXT NOT NULL
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        method          TEXT NOT NULL,
+        path            TEXT NOT NULL,
+        status          INTEGER NOT NULL,
+        duration_ms     INTEGER DEFAULT 0,
+        ip              TEXT DEFAULT '',
+        username        TEXT DEFAULT '',
+        user_id         INTEGER DEFAULT 0,
+        auth_type       TEXT DEFAULT '',
+        user_agent      TEXT DEFAULT '',
+        referer         TEXT DEFAULT '',
+        query           TEXT DEFAULT '',
+        request_id      TEXT DEFAULT '',
+        is_unknown_path INTEGER DEFAULT 0,
+        created_at      TEXT NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_mu_api_logs_user ON mu_api_access_logs(user_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_mu_api_logs_path ON mu_api_access_logs(path)",
@@ -349,6 +356,23 @@ _AGENT_MIGRATION_COLUMNS = [
 
 _MEMO_MIGRATION_COLUMNS = [
     ("source", "TEXT DEFAULT 'manual'"),
+]
+
+_MEMORIES_MIGRATION_COLUMNS = [
+    # 记忆创建时间：短期记忆 TTL 过期、容量清理的依据（与 timestamp 分离，timestamp 为最近更新时间）
+    ("created_at", "TEXT"),
+    # 内容归一化哈希：精确去重的快速匹配键（P1 原子去重）
+    ("content_hash", "TEXT"),
+]
+
+# 接口日志取证字段（P1）：旧库通过 ALTER TABLE 补齐
+_API_LOG_MIGRATION_COLUMNS = [
+    ("user_agent", "TEXT DEFAULT ''"),
+    ("referer", "TEXT DEFAULT ''"),
+    ("query", "TEXT DEFAULT ''"),
+    ("request_id", "TEXT DEFAULT ''"),
+    # 1 = 未匹配任何路由（扫描器探测常见路径），用于异常聚合
+    ("is_unknown_path", "INTEGER DEFAULT 0"),
 ]
 
 _USER_MIGRATION_COLUMNS = [
@@ -454,12 +478,22 @@ def init_db():
                             ("mu_chat_sessions", _SESSION_MIGRATION_COLUMNS),
                             ("mu_chat_messages", _MSG_MIGRATION_COLUMNS),
                             ("mu_mcp_servers", _MCP_SERVERS_MIGRATION_COLUMNS),
-                            ("mu_mcp_tools", _MCP_TOOLS_MIGRATION_COLUMNS)):
+                            ("mu_mcp_tools", _MCP_TOOLS_MIGRATION_COLUMNS),
+                            ("mu_memories", _MEMORIES_MIGRATION_COLUMNS),
+                            ("mu_api_access_logs", _API_LOG_MIGRATION_COLUMNS)):
             existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for col, coldef in cols:
                 if col not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coldef}")
-        # 迁移补列后才能创建的索引（依赖 is_public 等新列）
+        # 记忆 created_at 回填：旧库用 timestamp 兜底，保证 TTL 与容量清理可用
+        conn.execute("UPDATE mu_memories SET created_at = timestamp WHERE created_at IS NULL")
+        # 迁移补列后才能创建的索引（依赖 created_at / is_public 等新列）
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_mu_mem_created ON mu_memories(type, created_at)")
+        # 侦察取证：按来源 IP / 未知路径快速聚合（依赖 _API_LOG_MIGRATION_COLUMNS 补列）
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_mu_api_logs_ip ON mu_api_access_logs(ip, created_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_mu_api_logs_unknown ON mu_api_access_logs(is_unknown_path, created_at DESC)")
+        # content_hash 唯一索引在 memory_store._ensure_schema() 中创建：需先在 Python 侧
+        # 回填并去重存量哈希（SQLite 无内置哈希），避免旧库重复内容导致建唯一索引失败。
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mu_kb_public ON mu_knowledge_docs(is_public)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mu_mcp_tools_public ON mu_mcp_tools(is_public, enabled)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mu_mcp_servers_public ON mu_mcp_servers(is_public, enabled)")

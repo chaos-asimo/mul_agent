@@ -14,6 +14,10 @@ import os
 
 from fastapi import Request, HTTPException
 
+# 统一的中性错误文案：不暴露认证方式（API Key / session）、配置项名称，也不区分失败原因，
+# 避免匿名请求者据此推断内部认证设计或探测服务端是否启用 API Key 通道。
+_UNAUTHORIZED_DETAIL = "未认证"
+
 # 缓存环境变量解析结果（每次请求读取，便于运行时改 env 生效）
 def _load_api_keys() -> set:
     raw = os.environ.get("API_KEYS", "")
@@ -31,7 +35,7 @@ async def require_auth(request: Request):
                 if hmac.compare_digest(provided, key):
                     return {"auth": "api_key"}
             # 提供了 key 但无效 → 直接拒绝（不继续 fallback，避免 key 被爆破时泄露 session 状态）
-            raise HTTPException(status_code=401, detail="无效的 API Key")
+            raise HTTPException(status_code=401, detail=_UNAUTHORIZED_DETAIL)
 
     # 2) session 登录（v1 用 "user"，v3 多用户用 "mu_user"）
     session = getattr(request, "session", None)
@@ -40,7 +44,5 @@ async def require_auth(request: Request):
         if user:
             return {"auth": "session", "user": user}
 
-    # 3) 均未通过
-    if not api_keys:
-        raise HTTPException(status_code=401, detail="未认证：请配置 API_KEYS 环境变量后通过 X-API-Key 头访问，或登录后使用 session 访问")
-    raise HTTPException(status_code=401, detail="未认证：API Key 无效且未登录")
+    # 3) 均未通过：统一文案，不区分是否配置了 API_KEYS
+    raise HTTPException(status_code=401, detail=_UNAUTHORIZED_DETAIL)

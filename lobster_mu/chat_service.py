@@ -1820,13 +1820,17 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
             if keywords:
                 long_term_memories = memory_store.retrieve_by_keywords(user_id, keywords, memory_type='long_term', limit=5)
                 short_term_memories = memory_store.retrieve_by_keywords(user_id, keywords, memory_type='short_term', limit=5)
-                all_memories = long_term_memories + short_term_memories
+                # P1：长短期合并后按统一相关性评分排序，不再长期在前、短期在后硬拼
+                all_memories = sorted(long_term_memories + short_term_memories,
+                                      key=lambda m: m.get('score', 0.0), reverse=True)
                 if all_memories:
                     memory_context = "\n\n📚 根据历史对话，以下信息可能对回答有帮助：\n"
                     for i, memory in enumerate(all_memories[:8], 1):
                         mem_type = {"long_term": "长期记忆", "short_term": "短期记忆"}.get(memory['type'], memory['type'])
                         weight_info = f" (权重: {memory.get('weight', 1.0):.1f})" if memory.get('weight') else ""
-                        memory_context += f"{i}. [{mem_type}{weight_info}] {memory['content']}\n"
+                        # 单条记忆截断，防止超长存量记忆击穿注入预算
+                        mem_content = (memory.get('content') or '')[:300]
+                        memory_context += f"{i}. [{mem_type}{weight_info}] {mem_content}\n"
 
             # 知识库：embedding 模型未就绪时异步触发后台加载，不阻塞当前请求
             # （注：经排查「空闲后首请求卡 30 秒」根因在反代网络层，此处仅消除潜在同步阻塞路径）
@@ -1890,7 +1894,31 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                 try:
                     from lobster_mu.agent import TOOL_REGISTRY, ReActLoop, get_tool_schema_list
 
-                    max_steps = int(db_get_config("agent_max_steps", "3") or "3")
+                    # 步数预算按本次任务内容动态决定：每用户每任务独立（缓存键=user_id+内容哈希），
+                    # 全局配置仅作为 [min, max] 硬边界钳制，不再固定一个值。优先轻量模型分类，
+                    # 失败/超时/未配置自动降级为启发式，绝不阻塞主流程。
+                    from lobster_mu.agent.step_budget import resolve_max_steps
+                    _lo = int(db_get_config("agent_min_steps", "2") or "2")
+                    _hi = int(db_get_config("agent_max_steps", "8") or "8")
+                    _cheap_model = db_get_config("agent_cheap_model", "") or ""
+                    _cheap_adapter = None
+                    if _cheap_model:
+                        try:
+                            _cheap_adapter = get_default_llm_adapter(_cheap_model)
+                        except Exception:
+                            _cheap_adapter = None
+                    _intent_tool = (tool_call or {}).get("tool") if isinstance(tool_call, dict) else None
+                    max_steps, _budget_meta = resolve_max_steps(
+                        user_id, request.message, _intent_tool, _lo, _hi, _cheap_adapter,
+                    )
+                    try:
+                        print(f"[step_budget] user={user_id} steps={max_steps} "
+                              f"src={_budget_meta.get('source')} "
+                              f"complexity={_budget_meta.get('complexity')} "
+                              f"cached={_budget_meta.get('cached')} "
+                              f"reason={_budget_meta.get('reason')}")
+                    except Exception:
+                        pass
                     # 注意：不可命名为 tools，会遮蔽模块级 tools 导入
                     tool_schemas = get_tool_schema_list()
                     ctx_local = {"user_id": user_id, "session_id": session_id}
@@ -2666,18 +2694,23 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                                          model_name=getattr(adapter, "model_name", None),
                                          token_stats=token_stats)
 
-            # 对话记忆自动保存（user_id 隔离）
-            response_keywords = memory_store.extract_keywords(full_response, max_keywords=8)
-            combined_keywords = keywords + response_keywords
-            short_term_content = f"对话记录: 用户问 '{request.message}', AI回答要点: {full_response[:150]}"
-            memory_store.store(user_id, 'short_term', short_term_content,
-                               keywords=combined_keywords, session_id=session_id, weight=1.0)
-            if len(request.message) > 8 and len(full_response) > 20:
-                important_facts = extract_important_facts(request.message, full_response)
-                for fact in important_facts[:3]:
-                    memory_store.store(user_id, 'long_term', f"重要事实: {fact}",
-                                       keywords=memory_store.extract_keywords(fact),
-                                       session_id=session_id, weight=1.5)
+            # 对话记忆自动保存（user_id 隔离；失败不影响主响应）
+            # P0 修复：自动抽取的事实仅写入短期记忆（受 TTL 约束），不再写入长期记忆，
+            # 避免低精度正则把模型推测/通用建议沉淀为永久事实并被反复强化。
+            try:
+                response_keywords = memory_store.extract_keywords(full_response, max_keywords=8)
+                combined_keywords = keywords + response_keywords
+                short_term_content = f"对话记录: 用户问 '{request.message}', AI回答要点: {full_response[:150]}"
+                memory_store.store(user_id, 'short_term', short_term_content,
+                                   keywords=combined_keywords, session_id=session_id, weight=1.0)
+                if len(request.message) > 8 and len(full_response) > 20:
+                    important_facts = extract_important_facts(request.message, full_response)
+                    for fact in important_facts[:3]:
+                        memory_store.store(user_id, 'short_term', f"重要事实: {fact}",
+                                           keywords=memory_store.extract_keywords(fact),
+                                           session_id=session_id, weight=1.0)
+            except Exception as _me:
+                print(f"[DEBUG] 对话记忆自动保存失败（已忽略）: {_me}")
 
             done_event = {'success': True, 'content': '', 'session_id': session_id, 'done': True, 'model_name': adapter.model_name, 'token_stats': token_stats}
             if knowledge_sources:

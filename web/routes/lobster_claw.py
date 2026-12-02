@@ -2048,11 +2048,13 @@ async def chat_stream(request: ChatStreamRequest):
             if len(request.message) > 8 and len(full_response) > 20:
                 important_facts = extract_important_facts(request.message, full_response)
                 for fact in important_facts[:3]:
-                    long_term_content = f"重要事实: {fact}"
-                    memory_manager.store('long_term', long_term_content,
+                    # P0 对齐：自动抽取的事实来自 AI 回答，非用户确认，只存短期记忆（受 TTL 约束），
+                    # 不再写入长期记忆，避免污染长期召回。
+                    fact_content = f"重要事实: {fact}"
+                    memory_manager.store('short_term', fact_content,
                                        keywords=memory_manager.extract_keywords(fact),
                                        session_id=session_id,
-                                       weight=1.5)
+                                       weight=1.0)
             
             yield f"data: {json.dumps({'success': True, 'content': '', 'session_id': session_id, 'done': True, 'model_name': adapter.model_name, 'token_stats': token_stats})}\n\n"
         except Exception as e:

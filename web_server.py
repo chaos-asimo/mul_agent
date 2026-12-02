@@ -438,31 +438,56 @@ async def request_timing(request, call_next):
         logger.info("REQ %s %s %s -> %d (%.0fms)", _ip, request.method, _path, response.status_code, _elapsed_ms)
     return response
 
-# ---- 接口访问日志中间件（记录 /api/lobster-mu 请求，仅管理员可查） ----
+# ---- 接口访问日志中间件（记录 HTTP 请求，静态资源与高频探针除外；仅管理员可查） ----
 import asyncio as _asyncio
 import time as _time_mod
 from starlette.middleware.base import BaseHTTPMiddleware
 from lobster_mu.api_log import log_api_access
 
+# 静态资源前缀：不写库（量大且无取证价值）
+_API_LOG_STATIC_PREFIXES = (
+    "/assets/", "/static/", "/v2/assets/", "/v3/assets/", "/uploads/", "/favicon.ico",
+)
+# 查询串中的敏感参数，落库前脱敏
+_API_LOG_SENSITIVE_QS = re.compile(
+    r"(?i)(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|"
+    r"secret|session|sid|authorization|code)=([^&]*)"
+)
+
+
+def _redact_query(qs: str) -> str:
+    if not qs:
+        return ""
+    return _API_LOG_SENSITIVE_QS.sub(r"\1=***", qs)[:500]
+
 
 class ApiAccessLogMiddleware(BaseHTTPMiddleware):
-    """记录 v3 多用户模块（/api/lobster-mu）的每次 API 访问。
+    """记录 HTTP 请求（默认全路径，静态资源与高频探针除外）到 mu_api_access_logs。
     日志非阻塞投递到内存队列，由后台守护线程批量落盘，不占用请求线程；
-    任何异常静默吞掉，绝不影响请求。"""
+    任何异常静默吞掉，绝不影响请求。
+
+    取证字段：User-Agent / Referer / 脱敏后的查询串 / request_id，以及
+    is_unknown_path（未匹配任何路由，扫描器探测的典型特征）。"""
+
+    def _skip(self, path: str) -> bool:
+        if path in API_LOG_EXCLUDED_PATHS:
+            return True
+        return path.startswith(_API_LOG_STATIC_PREFIXES)
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
-        if not path.startswith("/api/lobster-mu"):
+        if self._skip(path):
             return await call_next(request)
         start = _time_mod.perf_counter()
         try:
             response = await call_next(request)
         except Exception:
-            self._safe_log(request, path, 500, int((_time_mod.perf_counter() - start) * 1000))
+            self._safe_log(request, path, 500, int((_time_mod.perf_counter() - start) * 1000), 1)
             raise
         dur_ms = int((_time_mod.perf_counter() - start) * 1000)
-        if path not in API_LOG_EXCLUDED_PATHS:
-            self._safe_log(request, path, response.status_code, dur_ms)
+        # 路由匹配结果由 Starlette router 写在 scope["route"]；为 None 即未知路径
+        unknown = 1 if request.scope.get("route") is None else 0
+        self._safe_log(request, path, response.status_code, dur_ms, unknown)
         # 慢请求同时打到主日志，便于与 handler 内 [perf] 分段计时对照：
         # 若此处很大但 handler_total 很小 => 耗时在 handler 之前（事件循环阻塞/锁等待）。
         if dur_ms > 3000:
@@ -470,7 +495,7 @@ class ApiAccessLogMiddleware(BaseHTTPMiddleware):
                            get_client_ip(request), request.method, path, dur_ms)
         return response
 
-    def _safe_log(self, request, path: str, status: int, duration_ms: int):
+    def _safe_log(self, request, path: str, status: int, duration_ms: int, unknown: int):
         try:
             ip = get_client_ip(request)
             session = getattr(request, "session", None) or {}
@@ -478,9 +503,20 @@ class ApiAccessLogMiddleware(BaseHTTPMiddleware):
             username = mu_user.get("username", "")
             user_id = mu_user.get("id", 0)
             auth_type = "session" if mu_user else "anon"
+            # 请求 ID：优先复用上游反代/调用方传入，便于跨日志关联
+            req_id = (request.headers.get("x-request-id") or "").strip()[:64]
+            if not req_id:
+                import uuid as _uuid
+                req_id = _uuid.uuid4().hex[:16]
             # 非阻塞投递到内存队列，由后台线程批量落盘（见 lobster_mu/api_log.py）
             log_api_access(
-                request.method, path, status, duration_ms, ip, username, user_id, auth_type)
+                request.method, path, status, duration_ms, ip, username, user_id, auth_type,
+                user_agent=(request.headers.get("user-agent") or "")[:300],
+                referer=(request.headers.get("referer") or "")[:300],
+                query=_redact_query(request.url.query or ""),
+                request_id=req_id,
+                is_unknown_path=unknown,
+            )
         except Exception:
             pass
 

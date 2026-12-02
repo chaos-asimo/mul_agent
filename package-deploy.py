@@ -27,6 +27,11 @@ EX_DIRS = {
 EX_FILES = {
     "mul_agent-linux-deploy.tar.gz", "package-deploy.ps1", "package-deploy.py",
     "test-notin.ps1", "test_memory.py", "test_memory2.py",
+    # 真实运行配置不进部署包：避免覆盖服务器已配置内容、避免密钥随包泄露。
+    # 保留 *.example.json，服务器缺省时 deploy.sh 会自动从 example 复制。
+    "models.json", "agents.json", "skills.json", "search_engines.json",
+    # 本地杂项不带到服务器
+    "便签.txt",
 }
 # Subdir names to always skip when recursing
 # fonts: 宿主机 assets/fonts 下的 wqy-microhei.ttc (~5MB)，镜像内已通过

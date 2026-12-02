@@ -24,8 +24,9 @@ QUEUE_MAXLEN = 20000    # 队列上限，超出丢弃最旧（日志可丢弃，
 
 _LOG_SQL = (
     "INSERT INTO mu_api_access_logs "
-    "(method, path, status, duration_ms, ip, username, user_id, auth_type, created_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "(method, path, status, duration_ms, ip, username, user_id, auth_type, "
+    " user_agent, referer, query, request_id, is_unknown_path, created_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 
@@ -38,6 +39,11 @@ def log_api_access(
     username: str = "",
     user_id: int = 0,
     auth_type: str = "",
+    user_agent: str = "",
+    referer: str = "",
+    query: str = "",
+    request_id: str = "",
+    is_unknown_path: int = 0,
 ):
     """投递一条接口访问日志到内存队列（非阻塞，立即返回）。
 
@@ -54,6 +60,11 @@ def log_api_access(
             username,
             user_id,
             auth_type,
+            user_agent,
+            referer,
+            query,
+            request_id,
+            is_unknown_path,
             datetime.now().isoformat(),
         )
         with _QUEUE_LOCK:

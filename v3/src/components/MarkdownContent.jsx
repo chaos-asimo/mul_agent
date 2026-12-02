@@ -35,6 +35,115 @@ function normalizeInlineBreaks(src) {
   return String(src).replace(/[ \t]+(\r?\n)/g, '$1').replace(/^[ \t]+/gm, '')
 }
 
+// 通用 strong 配对抽取：把每行内所有 `**...**` 配对提前抽出来为占位符（⟦S0⟧），
+// marked 解析后用 marked.parseInline 二次解析内容并还原为 <strong>。
+// 这样能完全绕过 marked 严格 CommonMark 规则的坑——「中文非标点紧贴 `**` + 后紧跟
+// 弯引号标点」时 marked 会判 left-flanking 失败导致 `**` 落单/错位。
+// 配对策略：
+//   - 偶数个 `**`：顺序两两配对（最近匹配）
+//   - 奇数个 `**`（>=3，AI 笔误多写）：首末配对，中间的 `**` 脱掉
+// 跳过代码围栏（``` 和 ~~~）和行内代码（`...`），不误伤代码里的 `**`。
+function extractStrong(src) {
+  const lines = String(src || '').split('\n')
+  const out = []
+  const store = []
+  let inFence = false
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (/^(```|~~~)/.test(trimmed)) {
+      inFence = !inFence
+      out.push(line)
+      continue
+    }
+    if (inFence) {
+      out.push(line)
+      continue
+    }
+    out.push(processStrongLine(line, store))
+  }
+  return { out: out.join('\n'), store }
+}
+
+function processStrongLine(line, store) {
+  // 抽出行内代码段为占位符，避免误处理其中的 **
+  const codeSpans = []
+  let masked = line.replace(/`[^`\n]+`/g, (m) => {
+    codeSpans.push(m)
+    return `⟦C${codeSpans.length - 1}⟧`
+  })
+
+  // 扫描所有 ** 的位置
+  const positions = []
+  let i = 0
+  while (i < masked.length - 1) {
+    if (masked[i] === '*' && masked[i + 1] === '*') {
+      positions.push(i)
+      i += 2
+    } else {
+      i++
+    }
+  }
+
+  if (positions.length < 2) {
+    return masked.replace(/⟦C(\d+)⟧/g, (_, n) => codeSpans[+n])
+  }
+
+  // 奇数个 → 首末配对，中间脱掉（方案 A）
+  if (positions.length % 2 === 1) {
+    const first = positions[0]
+    let result = masked.slice(0, first + 2)
+    let cursor = first + 2
+    for (let k = 1; k < positions.length - 1; k++) {
+      result += masked.slice(cursor, positions[k])
+      cursor = positions[k] + 2
+    }
+    result += masked.slice(cursor)
+    masked = result
+    // 重算位置（脱掉中间后只剩 2 个 **）
+    positions.length = 0
+    let j = 0
+    while (j < masked.length - 1) {
+      if (masked[j] === '*' && masked[j + 1] === '*') {
+        positions.push(j)
+        j += 2
+      } else {
+        j++
+      }
+    }
+  }
+
+  // 顺序两两配对抽取为占位符
+  let result = ''
+  let cursor = 0
+  for (let k = 0; k + 1 < positions.length; k += 2) {
+    const open = positions[k]
+    const close = positions[k + 1]
+    result += masked.slice(cursor, open)
+    const inner = masked.slice(open + 2, close)
+    const innerRestored = inner.replace(/⟦C(\d+)⟧/g, (_, n) => codeSpans[+n])
+    store.push(innerRestored)
+    result += `⟦S${store.length - 1}⟧`
+    cursor = close + 2
+  }
+  result += masked.slice(cursor)
+
+  return result.replace(/⟦C(\d+)⟧/g, (_, n) => codeSpans[+n])
+}
+
+function renderStrong(html, store) {
+  if (!store.length) return html
+  return html.replace(/⟦S(\d+)⟧/g, (_, n) => {
+    const inner = store[+n]
+    if (inner == null) return ''
+    // 用 marked.parseInline 二次解析内容，支持嵌套 em/链接/code
+    try {
+      return `<strong>${marked.parseInline(inner)}</strong>`
+    } catch {
+      return `<strong>${escapeHtml(inner)}</strong>`
+    }
+  })
+}
+
 // 去掉 URL 末尾误并入的标点（中英文括号/句号/逗号/分号/感叹问号等，含其百分号编码）
 const TRAIL_PUNCT = /(?:[。．.，,；;！!？?）)】」』]|%E3%80%82|%EF%BC%8E|%EF%BC%8C|%EF%BC%9B|%EF%BC%81|%EF%BC%9F|%EF%BC%89|%29|%2C|%3B|%21|%3F|%5D)+$/i
 function cleanUrl(u) {
@@ -361,7 +470,9 @@ function MarkdownContent({ content, streaming, urlSuffix }) {
     try {
       const { text, tables } = extractAsciiTables(content || '')
       const { out, mathStore } = extractMath(text)
-      let rawHtml = fixLiteralBold(sanitizeAnchors(marked.parse(normalizeInlineBreaks(out))))
+      const { out: strongOut, store: strongStore } = extractStrong(normalizeInlineBreaks(out))
+      let rawHtml = fixLiteralBold(sanitizeAnchors(marked.parse(strongOut)))
+      rawHtml = renderStrong(rawHtml, strongStore)
       rawHtml = renderMathInHtml(rawHtml, mathStore)
       rawHtml = applyAsciiTables(rawHtml, tables)
       return appendUrlSuffix(rawHtml, urlSuffix)

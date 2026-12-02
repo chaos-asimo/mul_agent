@@ -828,13 +828,15 @@ async def admin_api_access_logs(
     user_id: Optional[int] = None,
     path: Optional[str] = None,
     status: Optional[int] = None,
+    ip: Optional[str] = None,
+    only_abnormal: bool = False,
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     limit: int = 100,
     offset: int = 0,
     admin: dict = Depends(require_admin),
 ):
-    """管理员查询接口访问日志（可按用户/路径/状态码/时间范围筛选，分页）"""
+    """管理员查询接口访问日志（可按用户/路径/状态码/IP/异常/时间范围筛选，分页）"""
     _t0 = _time2.perf_counter()
     ensure_db()
     limit = max(1, min(limit, 1000))
@@ -850,6 +852,12 @@ async def admin_api_access_logs(
     if status is not None:
         where += " AND l.status = ?"
         params.append(status)
+    if ip:
+        where += " AND l.ip = ?"
+        params.append(ip)
+    if only_abnormal:
+        # 异常 = 4xx/5xx，或探测了不存在的路径（扫描器特征）
+        where += " AND (l.status >= 400 OR l.is_unknown_path = 1)"
     if start_time:
         where += " AND l.created_at >= ?"
         params.append(start_time)
@@ -864,7 +872,8 @@ async def admin_api_access_logs(
         ).fetchone()["c"]
         _t2 = _time2.perf_counter()
         rows = conn.execute(
-            f"SELECT l.id, l.method, l.path, l.status, l.duration_ms, l.ip, l.username, l.user_id, l.auth_type, l.created_at, u.display_name "
+            f"SELECT l.id, l.method, l.path, l.status, l.duration_ms, l.ip, l.username, l.user_id, l.auth_type, "
+            f"l.user_agent, l.referer, l.query, l.request_id, l.is_unknown_path, l.created_at, u.display_name "
             f"FROM mu_api_access_logs l LEFT JOIN users u ON u.id = l.user_id "
             f"WHERE {where} ORDER BY l.id DESC LIMIT ? OFFSET ?",
             params + [limit, offset],
@@ -2681,6 +2690,33 @@ async def mu_knowledge_upload(files: List[UploadFile] = File(...),
 @router.get("/knowledge/list")
 async def mu_knowledge_list(user: dict = Depends(get_mu_user)):
     return {"success": True, "data": knowledge_store.list_documents(user["id"])}
+
+
+@router.get("/knowledge/doc/{doc_id}/content")
+async def mu_knowledge_doc_content(doc_id: str, user: dict = Depends(get_mu_user)):
+    """查看本人知识库文档的提取文本内容（用于预览）"""
+    ensure_db()
+    doc = knowledge_store.get_user_doc_content(user["id"], doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="文档不存在")
+    return {"success": True, "file": doc}
+
+
+@router.get("/knowledge/doc/{doc_id}/raw")
+async def mu_knowledge_doc_raw(doc_id: str, download: int = 0, user: dict = Depends(get_mu_user)):
+    """取本人知识库文档的原始文件（默认 inline 预览；?download=1 强制下载）"""
+    from fastapi.responses import FileResponse
+    from lobster_mu.paths import uploads_dir
+    ensure_db()
+    info = knowledge_store.get_user_doc_file(user["id"], doc_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="原始文件不存在")
+    path = os.path.join(uploads_dir(user["id"]), info["stored_name"])
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="原始文件不存在")
+    if download:
+        return FileResponse(path, filename=info["filename"] or os.path.basename(path))
+    return FileResponse(path)
 
 
 @router.delete("/knowledge/{doc_id}")

@@ -320,7 +320,7 @@ function AdminUsers() {
   const [apiLogError, setApiLogError] = useState('')
   const [apiLogPage, setApiLogPage] = useState(1)
   const [apiLogMaximized, setApiLogMaximized] = useState(false)
-  const [apiLogFilter, setApiLogFilter] = useState({ username: '', path: '', status: '' })
+  const [apiLogFilter, setApiLogFilter] = useState({ username: '', path: '', status: '', ip: '', onlyAbnormal: false })
   const API_LOG_PAGE_SIZE = 20
 
   const loadApiLogs = useCallback(async (page = 1) => {
@@ -334,6 +334,8 @@ function AdminUsers() {
       }
       if (apiLogFilter.path) params.set('path', apiLogFilter.path)
       if (apiLogFilter.status) params.set('status', apiLogFilter.status)
+      if (apiLogFilter.ip) params.set('ip', apiLogFilter.ip)
+      if (apiLogFilter.onlyAbnormal) params.set('only_abnormal', 'true')
       params.set('limit', API_LOG_PAGE_SIZE)
       params.set('offset', (page - 1) * API_LOG_PAGE_SIZE)
       const res = await apiGet(`/admin/api-access-logs?${params.toString()}`)
@@ -357,7 +359,7 @@ function AdminUsers() {
 
   const closeApiLogsModal = () => {
     setShowApiLogs(false)
-    setApiLogFilter({ username: '', path: '', status: '' })
+    setApiLogFilter({ username: '', path: '', status: '', ip: '', onlyAbnormal: false })
     setApiLogPage(1)
     setApiLogMaximized(false)
   }
@@ -1548,8 +1550,22 @@ function AdminUsers() {
                 <option value="429">429</option>
                 <option value="500">500</option>
               </select>
-              {(apiLogFilter.username || apiLogFilter.path || apiLogFilter.status) && (
-                <button onClick={() => setApiLogFilter({ username: '', path: '', status: '' })} className={btnGhost}>
+              <input
+                className="px-3 py-1.5 text-xs t-bg-input border t-border-strong rounded-lg t-text w-36"
+                placeholder="按来源 IP 筛选"
+                value={apiLogFilter.ip}
+                onChange={(e) => setApiLogFilter({ ...apiLogFilter, ip: e.target.value })}
+              />
+              <label className="inline-flex items-center gap-1.5 text-xs t-text-muted cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={apiLogFilter.onlyAbnormal}
+                  onChange={(e) => setApiLogFilter({ ...apiLogFilter, onlyAbnormal: e.target.checked })}
+                />
+                仅异常（4xx/5xx 或未知路径）
+              </label>
+              {(apiLogFilter.username || apiLogFilter.path || apiLogFilter.status || apiLogFilter.ip || apiLogFilter.onlyAbnormal) && (
+                <button onClick={() => setApiLogFilter({ username: '', path: '', status: '', ip: '', onlyAbnormal: false })} className={btnGhost}>
                   清除筛选
                 </button>
               )}
@@ -1581,6 +1597,7 @@ function AdminUsers() {
                       <th className="px-2 py-2">用户</th>
                       <th className="px-2 py-2">IP</th>
                       <th className="px-2 py-2">认证</th>
+                      <th className="px-2 py-2">来源(UA)</th>
                       <th className="px-2 py-2 text-right">操作</th>
                     </tr>
                   </thead>
@@ -1592,7 +1609,13 @@ function AdminUsers() {
                         </td>
                         <td className="px-2 py-2 whitespace-nowrap font-medium">{log.method}</td>
                         <td className="px-2 py-2 max-w-[200px]">
-                          <div className="truncate" title={log.path}>{log.path}</div>
+                          <div className="truncate" title={`${log.method} ${log.path}${log.query ? '?' + log.query : ''}`}>
+                            {log.path}
+                            {log.query ? <span className="t-text-fainter">?{log.query}</span> : null}
+                          </div>
+                          {log.is_unknown_path ? (
+                            <span className="inline-block mt-0.5 px-1 rounded t-text-danger border t-border-danger text-[10px]">未知路径</span>
+                          ) : null}
                         </td>
                         <td className="px-2 py-2 whitespace-nowrap">
                           <span className={log.status >= 400 ? 't-text-danger' : 't-text-ok'}>{log.status}</span>
@@ -1601,6 +1624,11 @@ function AdminUsers() {
                         <td className="px-2 py-2 whitespace-nowrap font-medium">{log.display_name || log.username || '-'}</td>
                         <td className="px-2 py-2 t-text-faint whitespace-nowrap">{log.ip || '-'}</td>
                         <td className="px-2 py-2 t-text-faint whitespace-nowrap">{log.auth_type}</td>
+                        <td className="px-2 py-2 max-w-[180px]">
+                          <div className={`truncate ${log.user_agent ? 't-text-faint' : 't-text-fainter'}`} title={log.user_agent || '（无 User-Agent）'}>
+                            {log.user_agent || '-'}
+                          </div>
+                        </td>
                         <td className="px-2 py-2 text-right whitespace-nowrap">
                           <button onClick={() => handleDeleteApiLog(log)} className="t-text-faint t-hover-text-danger transition-colors" title="删除">
                             <Trash2 className="w-3.5 h-3.5" />

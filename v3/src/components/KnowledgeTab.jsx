@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
-import { UploadCloud, Trash2, Search, RefreshCw, BookOpen, ArrowLeft, Database } from 'lucide-react'
-import { apiGet, apiPost, apiDelete, apiUpload, formatSize } from '../api/client'
+import { UploadCloud, Trash2, Search, RefreshCw, BookOpen, ArrowLeft, Database, Eye } from 'lucide-react'
+import { apiGet, apiPost, apiDelete, apiUpload, formatSize, API_BASE } from '../api/client'
+import FileViewer from './FileViewer'
 
 function KnowledgeTab() {
   const [docs, setDocs] = useState([])
@@ -12,6 +13,7 @@ function KnowledgeTab() {
   const [query, setQuery] = useState('')
   const [results, setResults] = useState([])
   const [searching, setSearching] = useState(false)
+  const [viewing, setViewing] = useState(null)
 
   const loadData = useCallback(async () => {
     setLoading(true)
@@ -191,13 +193,22 @@ function KnowledgeTab() {
                   <p className="text-xs t-text-2 truncate flex-1" title={d.filename}>
                     {d.filename}
                   </p>
-                  <button
-                    onClick={() => handleDelete(d.id)}
-                    className="t-text-fainter t-hover-text-danger opacity-0 group-hover:opacity-100 transition-all shrink-0"
-                    title="删除"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      onClick={() => setViewing(d)}
+                      className="t-text-fainter t-hover-text-accent transition-colors"
+                      title="预览"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => handleDelete(d.id)}
+                      className="t-text-fainter t-hover-text-danger opacity-0 group-hover:opacity-100 transition-all"
+                      title="删除"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
                 <p className="text-[10px] t-text-faint mt-1">
                   {d.chunk_count} 个分块 · {formatSize(d.file_size)} · {d.created_at}
@@ -206,6 +217,16 @@ function KnowledgeTab() {
             ))
           )}
         </div>
+      )}
+
+      {viewing && (
+        <FileViewer
+          filename={viewing.filename}
+          rawUrl={`${API_BASE}/knowledge/doc/${viewing.id}/raw`}
+          contentUrl={`/knowledge/doc/${viewing.id}/content`}
+          textOnly={!viewing.has_raw}
+          onClose={() => setViewing(null)}
+        />
       )}
     </div>
   )

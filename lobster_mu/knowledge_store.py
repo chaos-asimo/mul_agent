@@ -383,13 +383,19 @@ def list_documents(user_id: int) -> List[Dict]:
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT id, filename, file_size, chunk_count, created_at, content_hash"
+            "SELECT id, filename, file_size, chunk_count, created_at, content_hash, stored_name"
             " FROM mu_knowledge_docs WHERE user_id = ? ORDER BY created_at DESC",
             (user_id,),
         ).fetchall()
     finally:
         conn.close()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        # 是否留存原始文件：有则可完整预览（PDF/Office/图片），无则只能看提取文本
+        d["has_raw"] = bool(d.pop("stored_name", ""))
+        out.append(d)
+    return out
 
 
 def delete_document(user_id: int, doc_id: str) -> Optional[int]:
@@ -664,6 +670,50 @@ def set_public(doc_id: str, is_public: bool, admin_user_id: int = None) -> Optio
         except Exception as e:
             logger.warning(f"[mu-kb] Chroma 公共标记同步失败 doc={doc_id}: {e}")
         return {"id": doc_id, "filename": doc["filename"], "is_public": bool(is_public)}
+    finally:
+        conn.close()
+
+
+def get_user_doc_file(user_id: int, doc_id: str) -> Optional[Dict]:
+    """取某用户名下知识库文档的原始文件信息，返回 {filename, stored_name}；
+    文档不存在、不属于该用户或未留存原文件（stored_name 为空）时返回 None。"""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT filename, stored_name FROM mu_knowledge_docs WHERE id = ? AND user_id = ?",
+            (doc_id, user_id),
+        ).fetchone()
+        if not row or not row["stored_name"]:
+            return None
+        return {"filename": row["filename"] or "", "stored_name": row["stored_name"]}
+    finally:
+        conn.close()
+
+
+def get_user_doc_content(user_id: int, doc_id: str) -> Optional[Dict]:
+    """读取某用户名下知识库文档的提取文本（拼接各分块）。
+    返回 {filename, file_size, content}；文档不存在或不属于该用户返回 None。"""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT filename, file_size, content_hash FROM mu_knowledge_docs WHERE id = ? AND user_id = ?",
+            (doc_id, user_id),
+        ).fetchone()
+        if not row:
+            return None
+        c_hash = row["content_hash"] or ""
+        content = ""
+        if c_hash:
+            chunks = conn.execute(
+                "SELECT content FROM kb_content_vectors WHERE content_hash = ? ORDER BY chunk_index",
+                (c_hash,),
+            ).fetchall()
+            content = "\n".join((c["content"] or "") for c in chunks)
+        return {
+            "filename": row["filename"] or "",
+            "file_size": row["file_size"] or 0,
+            "content": content,
+        }
     finally:
         conn.close()
 
