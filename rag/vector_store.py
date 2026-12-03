@@ -13,7 +13,7 @@ class VectorStore:
                 ``<package>/../data/rag_vectors.db``.
         """
         if db_path is None:
-            db_path = os.path.join(os.path.dirname(__file__), '..', 'data', 'rag_vectors.db')
+            db_path = os.path.join(os.path.dirname(__file__), '..', 'data', 'private', 'rag_vectors.db')
         self.db_path = os.path.abspath(db_path)
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._create_tables()

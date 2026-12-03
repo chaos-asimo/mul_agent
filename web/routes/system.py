@@ -84,7 +84,7 @@ async def get_hexagram_by_name(name: str):
     return {"status": "error", "message": "卦象不存在"}
 
 
-YIJING_HISTORY_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data", "yijing_history")
+YIJING_HISTORY_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data", "private", "yijing_history")
 
 
 def generate_yijing_markdown(data):

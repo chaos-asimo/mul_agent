@@ -196,7 +196,7 @@ def migrate(db_path: str, dry_run: bool = False) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description="知识库存量数据迁移到共享存储")
-    default_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "lobster_mu.db")
+    default_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "private", "lobster_mu.db")
     parser.add_argument("--db", default=default_db, help="SQLite 数据库路径")
     parser.add_argument("--dry-run", action="store_true", help="只统计不写入")
     args = parser.parse_args()

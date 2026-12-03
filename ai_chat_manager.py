@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # 历史记录存储路径
 BASE_DIR = os.path.dirname(__file__)
-HISTORY_DIR = os.path.abspath(os.path.join(BASE_DIR, "data", "ai_chat_history"))
+HISTORY_DIR = os.path.abspath(os.path.join(BASE_DIR, "data", "private", "ai_chat_history"))
 
 
 class ChatRole:

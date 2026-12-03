@@ -31,6 +31,7 @@ async def create_model(config: ModelConfigItem, managers: dict = Depends(get_man
             api_url=config.api_url,
             api_key=config.api_key,
             model_name=config.model_name,
+            temperature=config.temperature,
             enabled=config.enabled
         )
         model_manager.add(model)
@@ -54,6 +55,7 @@ async def update_model(model_id: str, config: ModelConfigItem, managers: dict = 
         api_url=config.api_url,
         api_key=config.api_key,
         model_name=config.model_name,
+        temperature=config.temperature,
         enabled=config.enabled
     )
     model_manager.update(model)

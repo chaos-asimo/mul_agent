@@ -7,8 +7,9 @@ from .adapter_base import LLMAdapter, LLMResponse
 class ClaudeAdapter(LLMAdapter):
     """Claude API adapter"""
 
-    def __init__(self, api_key: str, model_name: str, api_url: str = ""):
-        super().__init__(api_key, model_name, api_url)
+    def __init__(self, api_key: str, model_name: str, api_url: str = "",
+                 temperature: float = 0.7):
+        super().__init__(api_key, model_name, api_url, temperature)
         self.client = Anthropic(api_key=api_key)
 
     @staticmethod
@@ -67,7 +68,7 @@ class ClaudeAdapter(LLMAdapter):
                 model=self.model_name,
                 system=system_prompt,
                 messages=claude_messages,
-                temperature=kwargs.get("temperature", 0.7),
+                temperature=self._resolve_temperature(kwargs),
                 max_tokens=kwargs.get("max_tokens", 2000),
             )
 
@@ -138,7 +139,7 @@ class ClaudeAdapter(LLMAdapter):
                 model=self.model_name,
                 system=system_prompt,
                 messages=claude_messages,
-                temperature=kwargs.get("temperature", 0.7),
+                temperature=self._resolve_temperature(kwargs),
                 max_tokens=kwargs.get("max_tokens", 2000),
                 stream=True
             )

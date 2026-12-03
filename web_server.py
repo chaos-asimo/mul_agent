@@ -17,6 +17,14 @@ if _packages_dir not in sys.path:
 from utils.logger import setup_logging, logger
 setup_logging()
 
+# 启动最早期（任何业务模块 import / DB 连接 / 会话密钥读取之前）：
+# 把 data/ 根下的旧敏感资源一次性迁入 data/private/，沙箱仅挂载 data/shared/。
+try:
+    import data_paths
+    data_paths.migrate_legacy(logger)
+except Exception as _mig_err:
+    logger.warning("[data迁移] 启动迁移异常：%s", _mig_err)
+
 
 def get_client_ip(request) -> str:
     """获取真实客户端 IP（复用路由层实现：仅当对端是可信反代时才采信转发头）。"""
@@ -341,18 +349,18 @@ def _build_cors_config():
 def _load_session_secret() -> str:
     """加载会话签名密钥：不再使用代码内硬编码默认值（公钥泄露等于 session 可伪造）。
     优先环境变量 SESSION_SECRET_KEY；缺失或仍为示例弱值时，自动生成随机密钥并
-    持久化到 data/.session_secret（保证重启与多 worker 一致）。"""
+    持久化到 data/private/.session_secret（保证重启与多 worker 一致）。"""
     env_val = (os.environ.get("SESSION_SECRET_KEY") or "").strip()
     if env_val and env_val not in _WEAK_SESSION_SECRETS:
         return env_val
-    key_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", ".session_secret")
+    key_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "private", ".session_secret")
     try:
         os.makedirs(os.path.dirname(key_path), exist_ok=True)
         if os.path.exists(key_path):
             with open(key_path, "r", encoding="utf-8") as f:
                 saved = f.read().strip()
             if len(saved) >= 32:
-                logger.warning("[安全] SESSION_SECRET_KEY 未配置或仍为示例默认值，已使用 data/.session_secret 持久化密钥")
+                logger.warning("[安全] SESSION_SECRET_KEY 未配置或仍为示例默认值，已使用 data/private/.session_secret 持久化密钥")
                 return saved
         new_val = secrets.token_urlsafe(48)
         try:

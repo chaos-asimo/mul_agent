@@ -27,9 +27,9 @@ class FeishuConfig:
                 （项目根目录下 data/feishu_config.json）。
         """
         if config_path is None:
-            # 默认配置文件路径：<项目根>/data/feishu_config.json
+            # 默认配置文件路径：<项目根>/data/private/feishu_config.json
             config_path = os.path.join(
-                os.path.dirname(__file__), '..', 'data', 'feishu_config.json'
+                os.path.dirname(__file__), '..', 'data', 'private', 'feishu_config.json'
             )
         self.config_path = os.path.abspath(config_path)
         # 确保配置文件所在目录存在

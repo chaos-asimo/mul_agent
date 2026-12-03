@@ -1083,6 +1083,8 @@ class App {
         document.getElementById('form-api-url').value = model?.api_url || '';
         document.getElementById('form-api-key').value = model?.api_key || '';
         document.getElementById('form-model-name').value = model?.model_name || '';
+        document.getElementById('form-temperature').value =
+            (model?.temperature === undefined || model?.temperature === null) ? 0.7 : model.temperature;
         document.getElementById('form-enabled').checked = model?.enabled !== false;
 
         document.getElementById('modal').classList.add('active');
@@ -1150,6 +1152,9 @@ class App {
             data.api_url = document.getElementById('form-api-url').value;
             data.api_key = document.getElementById('form-api-key').value;
             data.model_name = document.getElementById('form-model-name').value;
+            const tempInput = document.getElementById('form-temperature');
+            const tempVal = tempInput ? parseFloat(tempInput.value) : NaN;
+            data.temperature = Number.isFinite(tempVal) ? tempVal : 0.7;
         } else if (this.currentModalType === 'agent') {
             data.role_description = document.getElementById('form-role-description').value;
             data.model_id = document.getElementById('form-model-id').value;

@@ -58,8 +58,8 @@ def _rewrite_app_paths(code: str, workdir: str) -> str:
     return _APP_PATH_RE.sub(lambda m: m.group(1) + wd, code)
 
 
-# 用户脚本归档目录：宿主机 data/scripts/<user_id>/（不挂载进沙箱，仅宿主机留存）
-ARCHIVE_DIR = os.path.join(str(BASE_DIR), "data", "scripts")
+# 用户脚本归档目录：宿主机 data/private/scripts/<user_id>/（不挂载进沙箱，仅宿主机留存）
+ARCHIVE_DIR = os.path.join(str(BASE_DIR), "data", "private", "scripts")
 
 
 def archive_user_script(code: str, user_id: int) -> Optional[str]:
@@ -553,10 +553,12 @@ class DockerExecutor(SandboxExecutor):
             mounts.append(f"--mount=type=bind,source={fdir},target=/files")
         except Exception:
             pass
-        # /data (ro)：数据目录只读
-        data_dir = os.path.join(BASE_DIR, "data")
-        if os.path.isdir(data_dir):
-            mounts.append(f"--mount=type=bind,source={self._host_path(data_dir)},target=/data,ro")
+        # /data/shared (ro)：仅公开只读数据共享目录挂进沙箱。
+        # 绝不挂载整个 data/：其中 private/ 含各 DB、会话密钥、飞书配置、脚本归档、
+        # 知识库等敏感与跨用户数据，整体挂载会导致任一用户沙箱可读全部租户数据。
+        shared_dir = os.path.join(BASE_DIR, "data", "shared")
+        if os.path.isdir(shared_dir):
+            mounts.append(f"--mount=type=bind,source={self._host_path(shared_dir)},target=/data/shared,ro")
         # /packages (ro)：第三方包只读。目录先确保存在，保证首次执行即可挂载，
         # 自动安装的包留在宿主机 packages/，后续容器直接复用，无需重新下载。
         try:

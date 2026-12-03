@@ -18,11 +18,24 @@ class LLMResponse:
 class LLMAdapter(ABC):
     """Abstract base class for LLM adapters"""
 
-    def __init__(self, api_key: str, model_name: str, api_url: str = ""):
+    def __init__(self, api_key: str, model_name: str, api_url: str = "",
+                 temperature: float = 0.7):
         self.api_key = api_key
         self.model_name = model_name
         self.api_url = api_url
+        try:
+            self.temperature = float(temperature)
+        except (TypeError, ValueError):
+            self.temperature = 0.7
         self._tokenizer = None
+
+    def _resolve_temperature(self, kwargs: Dict) -> float:
+        """取本次调用的 temperature：显式传入优先，否则用模型配置的默认值。
+
+        显式传 0 必须生效，因此不能用 `or` 兜底。
+        """
+        t = kwargs.get("temperature")
+        return self.temperature if t is None else float(t)
 
     @abstractmethod
     def chat(self, messages: List[Dict[str, str]], **kwargs) -> LLMResponse:

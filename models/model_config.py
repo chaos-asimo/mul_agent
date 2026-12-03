@@ -16,6 +16,7 @@ class ModelConfig:
     model_name: str = ""
     max_tokens: int = 4000
     context_window: int = 4000
+    temperature: float = 0.7
     enabled: bool = True
 
     def __post_init__(self):

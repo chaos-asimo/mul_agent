@@ -46,7 +46,7 @@ def cnt(cur, sql, args=()):
 
 def clean_v3():
     print("\n==== v3: data/lobster_mu.db (mu_memories) ====")
-    db_path = os.path.join(ROOT, "data", "lobster_mu.db")
+    db_path = os.path.join(ROOT, "data", "private", "lobster_mu.db")
     if not os.path.isfile(db_path):
         print("  跳过：文件不存在")
         return
@@ -114,7 +114,7 @@ def clean_v3():
 
 def clean_legacy():
     print("\n==== 旧版: data/memory.db (memories) ====")
-    db_path = os.path.join(ROOT, "data", "memory.db")
+    db_path = os.path.join(ROOT, "data", "private", "memory.db")
     if not os.path.isfile(db_path):
         print("  跳过：文件不存在")
         return

@@ -21,7 +21,7 @@ EXCLUDE_DIRS = {
     "node_modules", ".venv", "venv", "packages", ".git", "__pycache__",
     ".trae", ".pytest_cache", "dist", "build", ".idea", ".vscode",
 }
-MAIN_DB_REL = "data/lobster_mu.db"
+MAIN_DB_REL = "data/private/lobster_mu.db"
 MAX_ROWS_LIMIT = 1000
 QUERY_TIMEOUT = 15.0
 # 这些首关键字视为只读，其余语句需显式允许写

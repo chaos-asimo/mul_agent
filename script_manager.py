@@ -6,7 +6,7 @@ from datetime import datetime
 class ScriptManager:
     def __init__(self, db_path=None):
         if db_path is None:
-            db_path = os.path.join(os.path.dirname(__file__), 'data', 'scripts.db')
+            db_path = os.path.join(os.path.dirname(__file__), 'data', 'private', 'scripts.db')
         self.db_path = os.path.abspath(db_path)
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._create_tables()

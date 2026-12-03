@@ -79,7 +79,7 @@ def materialize(user_id: int, skill: Dict[str, Any]) -> str:
     """把技能的 scripts/references 落盘到 data/mu_skill_files/{uid}/{sid}/（幂等，内容变化才覆写）"""
     cfg = skill.get('config') or {}
     sid = skill.get('skill_id') or 'unknown'
-    root = os.path.join(BASE_DIR, 'data', 'mu_skill_files', str(user_id), sid)
+    root = os.path.join(BASE_DIR, 'data', 'private', 'mu_skill_files', str(user_id), sid)
     for sub, mapping in (('scripts', cfg.get('scripts') or {}), ('references', cfg.get('references') or {})):
         d = os.path.join(root, sub)
         os.makedirs(d, exist_ok=True)
@@ -260,7 +260,7 @@ def run_skillmd(user_id: int, skill: Dict[str, Any], params: Dict[str, Any],
     scripts_dir = os.path.join(root, 'scripts')
 
     # 工作目录放在私有 data/ 区（不经 web/static 直接暴露），且按用户隔离
-    work_dir = os.path.join(BASE_DIR, 'data', 'mu_skill_work', str(user_id),
+    work_dir = os.path.join(BASE_DIR, 'data', 'private', 'mu_skill_work', str(user_id),
                             f"{(skill.get('skill_id') or 'skill')[:8]}_{int(time.time())}")
     os.makedirs(work_dir, exist_ok=True)
     if material_text:

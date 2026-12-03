@@ -9,8 +9,9 @@ from lobster_mu.db import BASE_DIR
 
 STATIC_DIR = os.path.join(BASE_DIR, "web", "static")
 
-# 工具类端点（read/write/edit/list/exec）的只读附加根：data/ 只读
-USER_READ_ONLY_EXTRA = os.path.join(BASE_DIR, "data")
+# 工具类端点（read/write/edit/list/exec）的只读附加根：仅 data/shared/ 只读。
+# 不再放开整个 data/——其中 private/ 含 DB/密钥等跨用户敏感数据，放开即越权可读。
+USER_READ_ONLY_EXTRA = os.path.join(BASE_DIR, "data", "shared")
 
 _UNSAFE_NAME = re.compile(r"[^\w.\-\u4e00-\u9fff]+")
 

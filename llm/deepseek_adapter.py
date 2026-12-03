@@ -23,8 +23,9 @@ class _CollectedToolStream:
 class DeepSeekAdapter(LLMAdapter):
     """DeepSeek API adapter"""
 
-    def __init__(self, api_key: str, model_name: str, api_url: str = ""):
-        super().__init__(api_key, model_name, api_url)
+    def __init__(self, api_key: str, model_name: str, api_url: str = "",
+                 temperature: float = 0.7):
+        super().__init__(api_key, model_name, api_url, temperature)
         url = api_url or "https://api.deepseek.com/v1"
         self.client = OpenAI(api_key=api_key, base_url=url)
 
@@ -36,7 +37,7 @@ class DeepSeekAdapter(LLMAdapter):
             response = self.client.chat.completions.create(
                 model=self.model_name,
                 messages=messages,
-                temperature=kwargs.get("temperature", 0.7),
+                temperature=self._resolve_temperature(kwargs),
                 max_tokens=kwargs.get("max_tokens", 2000),
             )
 
@@ -93,7 +94,7 @@ class DeepSeekAdapter(LLMAdapter):
             stream = _create_stream(self.client, dict(
                 model=self.model_name,
                 messages=messages,
-                temperature=kwargs.get("temperature", 0.7),
+                temperature=self._resolve_temperature(kwargs),
                 max_tokens=kwargs.get("max_tokens", 2000),
             ))
 
@@ -191,7 +192,7 @@ class DeepSeekAdapter(LLMAdapter):
         try:
             stream = _create_stream(self.client, dict(
                 model=self.model_name, messages=messages, tools=tools,
-                tool_choice="auto", temperature=kwargs.get("temperature", 0.7),
+                tool_choice="auto", temperature=self._resolve_temperature(kwargs),
             ))
             for chunk in stream:
                 u = _chunk_usage(chunk)

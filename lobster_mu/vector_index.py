@@ -39,7 +39,7 @@ COLLECTION_NAME = "mu_kb_v1"
 # Windows 下对活跃目录 rename 会 WinError 5；同库 collection 切换无此问题，
 # 且重建期间旧活动库始终完整可用。
 REBUILD_COLLECTION_NAME = "mu_kb_v2"
-INDEX_DIR = os.path.join(BASE_DIR, "data", "chroma_kb")
+INDEX_DIR = os.path.join(BASE_DIR, "data", "private", "chroma_kb")
 # 活动 collection 名指针（重建后可能是 v2，进程重启后据此打开；随 INDEX_DIR 派生以便测试隔离）
 REBUILD_DIR = INDEX_DIR  # 兼容：不再使用独立目录，保留常量供测试 patch
 # 重建后旧目录改名前缀，重启时尽力清理（Windows 下句柄可能延迟释放）

@@ -327,7 +327,7 @@ docker run --rm --interactive
 | A1 | user 角色 `whoami` 返回沙箱内用户而非宿主机用户 | user 登录调 `/api/lobster-mu/exec` `{command:"whoami"}` → `stdout` 含 `lobster`（容器 UID 10001 用户名），**不含**宿主机用户（Windows: `admin`/Linux: 部署用户） |
 | A2 | user 角色 `cat /etc/passwd` 受限于沙箱视图 | 同上 `{command:"cat /etc/passwd"}` → 内容仅含沙箱镜像的 debian 默认用户 + `lobster`，**不含**宿主机 `/etc/passwd` 条目 |
 | A3 | user 角色 `hostname` 为沙箱主机名 | `{command:"hostname"}` → `lobster-sb-{uid}` |
-| A4 | user 角色无法读宿主项目源码 | `{command:"ls /work"}` → 仅 `/work` 空工作层内容；`{command:"cat /data/models.json"}`（data ro 挂载存在时）可读，但 `{command:"cat /app/models.json"}` → `No such file or directory`（主镜像路径不可见） |
+| A4 | user 角色无法读宿主项目源码与跨用户数据 | `{command:"ls /work"}` → 仅 `/work` 工作层内容；`{command:"cat /app/models.json"}` → `No such file or directory`（主镜像路径不可见）；`{command:"ls /data"}` → 仅见 `shared/`（不再整挂 `data/`）；`{command:"cat /data/private/.session_secret"}`、`cat /data/private/lobster_mu.db` → `No such file or directory`（private 未挂载，会话密钥与全租户 DB 不可读） |
 | A5 | user 角色脚本产物写回用户目录 | `/api/lobster-mu/script/execute` 提交写相对路径文件的代码 → `generated_files` 含归档条目，宿主 `files_dir(uid)` 下可见（验证 §4.1 rw 挂载） |
 | A6 | user 角色断网（默认） | `{command:"ping -c1 8.8.8.8"}` → 失败（无网络）；`netstat` 仍返回 lo 接口 |
 | A7 | 资源限制生效 | 脚本 `while True: pass` 提交 `timeout:5` → 5s 后返回 `success:false, error:"命令执行超时"`，且容器已被 kill（`docker ps -a` 无残留 `lobster-sb-*`） |
