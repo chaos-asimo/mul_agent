@@ -52,6 +52,7 @@ class _ToolStreamIter:
                 tools=self._tools,
                 tool_choice="auto",
                 temperature=self._adapter._resolve_temperature(self._kwargs),
+                top_p=self._adapter._resolve_top_p(self._kwargs),
             ))
             for chunk in stream:
                 u = _chunk_usage(chunk)
@@ -131,8 +132,8 @@ class OpenAIAdapter(LLMAdapter):
     """OpenAI API adapter"""
 
     def __init__(self, api_key: str, model_name: str, api_url: str = "",
-                 temperature: float = 0.7):
-        super().__init__(api_key, model_name, api_url, temperature)
+                 temperature: float = 0.7, top_p: float = 1.0):
+        super().__init__(api_key, model_name, api_url, temperature, top_p)
         url = api_url or "https://api.openai.com/v1"
         self.client = OpenAI(api_key=api_key, base_url=url)
 
@@ -147,7 +148,7 @@ class OpenAIAdapter(LLMAdapter):
                 messages=messages,
                 temperature=self._resolve_temperature(kwargs),
                 # max_tokens不设置，让模型根据上下文自动决定输出长度
-                top_p=kwargs.get("top_p", 1.0),
+                top_p=self._resolve_top_p(kwargs),
             )
 
             content = response.choices[0].message.content or ""
@@ -211,7 +212,7 @@ class OpenAIAdapter(LLMAdapter):
                 model=self.model_name,
                 messages=messages,
                 temperature=self._resolve_temperature(kwargs),
-                top_p=kwargs.get("top_p", 1.0),
+                top_p=self._resolve_top_p(kwargs),
             )
             # 默认不限制 max_tokens；调用方显式传入时生效（如 PPT 大纲生成需要更长输出）
             if kwargs.get("max_tokens"):

@@ -24,8 +24,8 @@ class DeepSeekAdapter(LLMAdapter):
     """DeepSeek API adapter"""
 
     def __init__(self, api_key: str, model_name: str, api_url: str = "",
-                 temperature: float = 0.7):
-        super().__init__(api_key, model_name, api_url, temperature)
+                 temperature: float = 0.7, top_p: float = 1.0):
+        super().__init__(api_key, model_name, api_url, temperature, top_p)
         url = api_url or "https://api.deepseek.com/v1"
         self.client = OpenAI(api_key=api_key, base_url=url)
 
@@ -38,6 +38,7 @@ class DeepSeekAdapter(LLMAdapter):
                 model=self.model_name,
                 messages=messages,
                 temperature=self._resolve_temperature(kwargs),
+                top_p=self._resolve_top_p(kwargs),
                 max_tokens=kwargs.get("max_tokens", 2000),
             )
 
@@ -95,6 +96,7 @@ class DeepSeekAdapter(LLMAdapter):
                 model=self.model_name,
                 messages=messages,
                 temperature=self._resolve_temperature(kwargs),
+                top_p=self._resolve_top_p(kwargs),
                 max_tokens=kwargs.get("max_tokens", 2000),
             ))
 
@@ -193,6 +195,7 @@ class DeepSeekAdapter(LLMAdapter):
             stream = _create_stream(self.client, dict(
                 model=self.model_name, messages=messages, tools=tools,
                 tool_choice="auto", temperature=self._resolve_temperature(kwargs),
+                top_p=self._resolve_top_p(kwargs),
             ))
             for chunk in stream:
                 u = _chunk_usage(chunk)

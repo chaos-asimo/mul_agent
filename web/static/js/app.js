@@ -385,15 +385,61 @@ class App {
     }
 
     async loadModels() {
-        // 模型列表通过后端模板渲染，暂不需要动态加载
-        // 如果需要动态加载，可以取消下面的注释
-        // try {
-        //     const response = await fetch(`${this.baseUrl}/api/models`);
-        //     const models = await response.json();
-        //     this.renderModels(models);
-        // } catch (error) {
-        //     console.error('加载模型失败:', error);
-        // }
+        try {
+            const response = await fetch(`${this.baseUrl}/api/models`);
+            const models = await response.json();
+            this.renderModels(models);
+            this.renderModelSelectOptions(models);
+        } catch (error) {
+            console.error('加载模型失败:', error);
+        }
+    }
+
+    renderModels(models) {
+        const list = document.getElementById('models-list');
+        if (!list) return;
+        if (!models || models.length === 0) {
+            list.innerHTML = '<div class="empty-hint">暂无模型，请点击「添加模型」</div>';
+            return;
+        }
+        list.innerHTML = models.map(m => `
+            <div class="config-card" data-id="${this.escapeHtml(m.id)}">
+                <div class="card-header">
+                    <span class="card-title">${this.escapeHtml(m.name || '')}</span>
+                    <div class="card-actions">
+                        <button class="action-btn test-btn" title="测试连接">
+                            <i class="fas fa-plug"></i>
+                        </button>
+                        <button class="action-btn edit-btn" title="编辑">
+                            <i class="fas fa-edit"></i>
+                        </button>
+                        <button class="action-btn delete-btn" title="删除">
+                            <i class="fas fa-trash"></i>
+                        </button>
+                    </div>
+                </div>
+                <div class="card-body">
+                    <div class="badge-row">
+                        <span class="badge badge-info">${this.escapeHtml(m.api_type || '')}</span>
+                        <span class="badge badge-default">${this.escapeHtml(m.model_name || '')}</span>
+                        ${m.enabled
+                            ? '<span class="badge badge-success">已启用</span>'
+                            : '<span class="badge badge-warning">已禁用</span>'}
+                    </div>
+                </div>
+            </div>`).join('');
+    }
+
+    renderModelSelectOptions(models) {
+        const select = document.getElementById('form-model-id');
+        if (!select) return;
+        const current = select.value;
+        select.innerHTML = (models || []).map(m =>
+            `<option value="${this.escapeHtml(m.id)}">${this.escapeHtml(m.name || '')}</option>`
+        ).join('');
+        if (current && (models || []).some(m => m.id === current)) {
+            select.value = current;
+        }
     }
 
     async loadAttachments() {
@@ -1085,6 +1131,8 @@ class App {
         document.getElementById('form-model-name').value = model?.model_name || '';
         document.getElementById('form-temperature').value =
             (model?.temperature === undefined || model?.temperature === null) ? 0.7 : model.temperature;
+        document.getElementById('form-top-p').value =
+            (model?.top_p === undefined || model?.top_p === null) ? 1.0 : model.top_p;
         document.getElementById('form-enabled').checked = model?.enabled !== false;
 
         document.getElementById('modal').classList.add('active');
@@ -1155,6 +1203,9 @@ class App {
             const tempInput = document.getElementById('form-temperature');
             const tempVal = tempInput ? parseFloat(tempInput.value) : NaN;
             data.temperature = Number.isFinite(tempVal) ? tempVal : 0.7;
+            const topPInput = document.getElementById('form-top-p');
+            const topPVal = topPInput ? parseFloat(topPInput.value) : NaN;
+            data.top_p = Number.isFinite(topPVal) ? topPVal : 1.0;
         } else if (this.currentModalType === 'agent') {
             data.role_description = document.getElementById('form-role-description').value;
             data.model_id = document.getElementById('form-model-id').value;
@@ -1189,15 +1240,17 @@ class App {
             const result = await response.json();
             if (result.status === 'success') {
                 this.addLog(result.message);
+                // closeModal() 会清空 currentModalType，需先缓存再关闭
+                const modalType = this.currentModalType;
                 // 保存后不跳转，只关闭弹窗并刷新当前面板
                 this.closeModal();
-                if (this.currentModalType === 'model') {
+                if (modalType === 'model') {
                     this.loadModels();
-                } else if (this.currentModalType === 'agent') {
+                } else if (modalType === 'agent') {
                     this.loadAgents();
-                } else if (this.currentModalType === 'search') {
+                } else if (modalType === 'search') {
                     this.loadSearchEngines();
-                } else if (this.currentModalType === 'skill') {
+                } else if (modalType === 'skill') {
                     this.loadSkills();
                 }
             } else {

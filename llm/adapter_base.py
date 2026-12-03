@@ -15,18 +15,23 @@ class LLMResponse:
     raw_response: Optional[Dict] = None
 
 
+def _coerce_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class LLMAdapter(ABC):
     """Abstract base class for LLM adapters"""
 
     def __init__(self, api_key: str, model_name: str, api_url: str = "",
-                 temperature: float = 0.7):
+                 temperature: float = 0.7, top_p: float = 1.0):
         self.api_key = api_key
         self.model_name = model_name
         self.api_url = api_url
-        try:
-            self.temperature = float(temperature)
-        except (TypeError, ValueError):
-            self.temperature = 0.7
+        self.temperature = _coerce_float(temperature, 0.7)
+        self.top_p = _coerce_float(top_p, 1.0)
         self._tokenizer = None
 
     def _resolve_temperature(self, kwargs: Dict) -> float:
@@ -36,6 +41,11 @@ class LLMAdapter(ABC):
         """
         t = kwargs.get("temperature")
         return self.temperature if t is None else float(t)
+
+    def _resolve_top_p(self, kwargs: Dict) -> float:
+        """取本次调用的 top_p：显式传入优先，否则用模型配置的默认值。"""
+        p = kwargs.get("top_p")
+        return self.top_p if p is None else float(p)
 
     @abstractmethod
     def chat(self, messages: List[Dict[str, str]], **kwargs) -> LLMResponse:

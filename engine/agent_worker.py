@@ -229,21 +229,24 @@ def create_llm_adapter(model_config: ModelConfig) -> Optional[LLMAdapter]:
             api_key=model_config.api_key,
             model_name=model_config.model_name,
             api_url=model_config.api_url,
-            temperature=model_config.temperature
+            temperature=model_config.temperature,
+            top_p=model_config.top_p
         )
     elif model_config.api_type == "claude":
         return ClaudeAdapter(
             api_key=model_config.api_key,
             model_name=model_config.model_name,
             api_url=model_config.api_url,
-            temperature=model_config.temperature
+            temperature=model_config.temperature,
+            top_p=model_config.top_p
         )
     elif model_config.api_type == "deepseek":
         return DeepSeekAdapter(
             api_key=model_config.api_key,
             model_name=model_config.model_name,
             api_url=model_config.api_url,
-            temperature=model_config.temperature
+            temperature=model_config.temperature,
+            top_p=model_config.top_p
         )
     return None
 

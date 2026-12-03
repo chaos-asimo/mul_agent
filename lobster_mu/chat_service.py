@@ -2041,9 +2041,11 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                             _react_saved = _react_saved.rstrip() + "\n\n" + _lk
                             yield "data: " + json.dumps({'success': True, 'content': "\n\n" + _lk + "\n", 'session_id': session_id}) + "\n\n"
                         # 保存 AI 回复到数据库（ReAct 路径直接 return，不会走到下方常规保存逻辑）
-                        session_store.append_message(user_id, session_id, "assistant", _react_saved,
-                                                     model_name=getattr(adapter, "model_name", None),
-                                                     token_stats=token_stats)
+                        # 空输出（安全过滤/流式中断）不入历史，避免污染后续上下文
+                        if _react_saved.strip():
+                            session_store.append_message(user_id, session_id, "assistant", _react_saved,
+                                                         model_name=getattr(adapter, "model_name", None),
+                                                         token_stats=token_stats)
                         done_event = {'success': True, 'content': '', 'session_id': session_id, 'done': True,
                                       'model_name': adapter.model_name, 'token_stats': token_stats}
                         # ReAct 路径独立 return，需自行生成启发式追问（失败/为空则省略）
@@ -2690,25 +2692,29 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                 final_response = final_response.rstrip() + "\n\n" + _lk
                 yield "data: " + json.dumps({'success': True, 'content': "\n\n" + _lk + "\n", 'session_id': session_id}) + "\n\n"
 
-            session_store.append_message(user_id, session_id, "assistant", final_response,
-                                         model_name=getattr(adapter, "model_name", None),
-                                         token_stats=token_stats)
+            # 空输出（安全过滤/流式中断）不入历史，避免污染后续上下文
+            if final_response.strip():
+                session_store.append_message(user_id, session_id, "assistant", final_response,
+                                             model_name=getattr(adapter, "model_name", None),
+                                             token_stats=token_stats)
 
             # 对话记忆自动保存（user_id 隔离；失败不影响主响应）
             # P0 修复：自动抽取的事实仅写入短期记忆（受 TTL 约束），不再写入长期记忆，
             # 避免低精度正则把模型推测/通用建议沉淀为永久事实并被反复强化。
             try:
-                response_keywords = memory_store.extract_keywords(full_response, max_keywords=8)
-                combined_keywords = keywords + response_keywords
-                short_term_content = f"对话记录: 用户问 '{request.message}', AI回答要点: {full_response[:150]}"
-                memory_store.store(user_id, 'short_term', short_term_content,
-                                   keywords=combined_keywords, session_id=session_id, weight=1.0)
-                if len(request.message) > 8 and len(full_response) > 20:
-                    important_facts = extract_important_facts(request.message, full_response)
-                    for fact in important_facts[:3]:
-                        memory_store.store(user_id, 'short_term', f"重要事实: {fact}",
-                                           keywords=memory_store.extract_keywords(fact),
-                                           session_id=session_id, weight=1.0)
+                # 空输出不写入记忆，避免沉淀无意义的空回答
+                if full_response.strip():
+                    response_keywords = memory_store.extract_keywords(full_response, max_keywords=8)
+                    combined_keywords = keywords + response_keywords
+                    short_term_content = f"对话记录: 用户问 '{request.message}', AI回答要点: {full_response[:150]}"
+                    memory_store.store(user_id, 'short_term', short_term_content,
+                                       keywords=combined_keywords, session_id=session_id, weight=1.0)
+                    if len(request.message) > 8 and len(full_response) > 20:
+                        important_facts = extract_important_facts(request.message, full_response)
+                        for fact in important_facts[:3]:
+                            memory_store.store(user_id, 'short_term', f"重要事实: {fact}",
+                                               keywords=memory_store.extract_keywords(fact),
+                                               session_id=session_id, weight=1.0)
             except Exception as _me:
                 print(f"[DEBUG] 对话记忆自动保存失败（已忽略）: {_me}")
 
@@ -2793,7 +2799,9 @@ def chat_message_once(user_id: int, request: ChatMessageRequest) -> dict:
         response = adapter.chat(messages)
         content = response.content
         session_store.append_message(user_id, session_id, "user", request.message)
-        session_store.append_message(user_id, session_id, "assistant", content)
+        # 空输出（安全过滤/流式中断）不入历史
+        if content and content.strip():
+            session_store.append_message(user_id, session_id, "assistant", content)
         return {"success": True, "content": content, "session_id": session_id}
     except Exception as e:
         return {"success": False, "error": str(e)}

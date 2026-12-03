@@ -11,6 +11,7 @@ class ModelConfigItem(BaseModel):
     api_key: str
     model_name: str
     temperature: float = 0.7
+    top_p: float = 1.0
     enabled: bool
 
 
