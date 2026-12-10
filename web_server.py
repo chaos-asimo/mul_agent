@@ -559,8 +559,73 @@ jinja_env = Environment(
     autoescape=True,
     cache_size=0
 )
-app.mount("/static", StaticFiles(directory="web/static"), name="static")
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+class _MuUserStaticFiles(StaticFiles):
+    """/static 挂载的用户文件归属校验（防越权直链下载）。
+
+    uploads/claw/{uid}/、lobster-claw-files/{uid}/、mu-files/{uid}/ 是各用户的
+    上传与产物目录：正常功能均走 /api/lobster-mu/... 鉴权端点访问，此处拦截
+    直接 URL 访问——必须已登录且路径 uid 与当前用户一致（admin 放行）。
+    未登录/越权统一返回 404，不暴露文件是否存在；其余静态资源不受影响。
+    """
+
+    _PROTECTED_PREFIXES = ("uploads/claw/", "lobster-claw-files/", "mu-files/")
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            # Starlette Mount 不剥 scope["path"]（只写 root_path），需自行去掉挂载前缀
+            path = scope.get("path") or ""
+            root = scope.get("root_path") or ""
+            if root and path.startswith(root):
+                path = path[len(root):]
+            rel = path.lstrip("/")
+            for prefix in self._PROTECTED_PREFIXES:
+                if rel.startswith(prefix):
+                    if not self._allowed(scope, rel[len(prefix):]):
+                        response = JSONResponse({"detail": "Not Found"}, status_code=404)
+                        await response(scope, receive, send)
+                        return
+                    break
+        await super().__call__(scope, receive, send)
+
+    @staticmethod
+    def _allowed(scope, rest: str) -> bool:
+        # scope["session"] 由 SessionMiddleware 写入；mount 在 router 内，必已解析
+        mu = (scope.get("session") or {}).get("mu_user") or {}
+        uid = mu.get("id")
+        if not uid:
+            return False
+        if mu.get("role") == "admin":
+            return True
+        owner = rest.split("/", 1)[0]
+        # 无 uid 段的老版平铺文件无归属信息：登录即可访问（admin 上面已放行）
+        if not owner.isdigit():
+            return True
+        return int(owner) == int(uid)
+
+
+app.mount("/static", _MuUserStaticFiles(directory="web/static"), name="static")
+
+
+class _LoginRequiredStaticFiles(StaticFiles):
+    """/uploads 挂载：AI 生成图片/视频与老版附件的公共暂存池。
+
+    文件名不含用户归属（img_时间戳_随机 / task_任务id），无法做用户级隔离，
+    故要求登录即可访问（老版 session.user 或多用户 session.mu_user 均可）；
+    匿名统一 404。多用户生图产物会复制到本人目录（tools._copy_image_to_user），
+    不依赖此处的直接访问。
+    """
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            session = scope.get("session") or {}
+            if not (session.get("user") or session.get("mu_user")):
+                response = JSONResponse({"detail": "Not Found"}, status_code=404)
+                await response(scope, receive, send)
+                return
+        await super().__call__(scope, receive, send)
+
+
+app.mount("/uploads", _LoginRequiredStaticFiles(directory="uploads"), name="uploads")
 os.makedirs("web/static/v2/assets", exist_ok=True)
 app.mount("/v2/assets", StaticFiles(directory="web/static/v2/assets"), name="v2-assets")
 os.makedirs("web/static/v3/assets", exist_ok=True)
