@@ -117,6 +117,7 @@ class ClaudeAdapter(LLMAdapter):
         import time
         from .model_call_logger import model_call_logger
         start_time = time.time()
+        first_token_time = None
         full_response = ""
         total_tokens = 0
         prompt_tokens = 0
@@ -148,10 +149,14 @@ class ClaudeAdapter(LLMAdapter):
             
             for chunk in stream:
                 if chunk.type == "content_block_delta" and chunk.delta.text:
+                    if first_token_time is None:
+                        first_token_time = time.time()
                     content = chunk.delta.text
                     full_response += content
                     yield content
                 elif chunk.type == "content_block_start" and chunk.content_block and chunk.content_block.type == "text":
+                    if first_token_time is None:
+                        first_token_time = time.time()
                     content = chunk.content_block.text
                     full_response += content
                     yield content
@@ -182,7 +187,8 @@ class ClaudeAdapter(LLMAdapter):
                 total_tokens=total_tokens,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
-                duration=duration
+                duration=duration,
+                ttft=(first_token_time - start_time) if first_token_time else 0.0,
             )
             _logged = True
 
@@ -220,6 +226,7 @@ class ClaudeAdapter(LLMAdapter):
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     duration=duration,
+                    ttft=(first_token_time - start_time) if first_token_time else 0.0,
                     error="interrupted: 生成中断（客户端断开或提前取消）"
                 )
 

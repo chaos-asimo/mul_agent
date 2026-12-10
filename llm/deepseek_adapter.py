@@ -84,6 +84,7 @@ class DeepSeekAdapter(LLMAdapter):
         """Send streaming chat request to DeepSeek API, yields chunks"""
         import time
         start_time = time.time()
+        first_token_time = None
         full_response = ""
         total_tokens = 0
         prompt_tokens = 0
@@ -112,6 +113,8 @@ class DeepSeekAdapter(LLMAdapter):
                         import json as _json
                         yield _json.dumps({"__think__": rc}, ensure_ascii=False)
                     if delta.content is not None:
+                        if first_token_time is None:
+                            first_token_time = time.time()
                         content = delta.content
                         full_response += content
                         yield content
@@ -135,7 +138,8 @@ class DeepSeekAdapter(LLMAdapter):
                 total_tokens=total_tokens,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
-                duration=duration
+                duration=duration,
+                ttft=(first_token_time - start_time) if first_token_time else 0.0,
             )
             _logged = True
 
@@ -175,6 +179,7 @@ class DeepSeekAdapter(LLMAdapter):
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     duration=duration,
+                    ttft=(first_token_time - start_time) if first_token_time else 0.0,
                     error="interrupted: 生成中断（客户端断开或提前取消）"
                 )
 
@@ -186,6 +191,7 @@ class DeepSeekAdapter(LLMAdapter):
         import time
 
         start = time.time()
+        first_token_time = None
         chunks = []
         full_content = ""
         tool_calls_buf = []
@@ -208,6 +214,8 @@ class DeepSeekAdapter(LLMAdapter):
                 if rc and kwargs.get("include_reasoning"):
                     chunks.append({"type": "reasoning", "content": rc})
                 if delta.content:
+                    if first_token_time is None:
+                        first_token_time = time.time()
                     full_content += delta.content
                     chunks.append({"type": "content", "content": delta.content})
                 if delta.tool_calls:
@@ -232,6 +240,7 @@ class DeepSeekAdapter(LLMAdapter):
             model_call_logger.log_call(
                 model_name=self.model_name, messages=messages, response=full_content,
                 total_tokens=pt + ct, prompt_tokens=pt, completion_tokens=ct, duration=duration,
+                ttft=(first_token_time - start) if first_token_time else 0.0,
             )
             chunks.append({"type": "stats", "stats": stats})
         except Exception as e:

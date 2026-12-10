@@ -42,6 +42,7 @@ class _ToolStreamIter:
 
     def __iter__(self):
         start = time.time()
+        first_token_time = None
         include_reasoning = bool(self._kwargs.get("include_reasoning"))
         usage = None
         _logged = False
@@ -66,6 +67,8 @@ class _ToolStreamIter:
                 if rc and include_reasoning:
                     yield {"type": "reasoning", "content": rc}
                 if delta.content:
+                    if first_token_time is None:
+                        first_token_time = time.time()
                     self._full_content += delta.content
                     yield {"type": "content", "content": delta.content}
                 if delta.tool_calls:
@@ -93,6 +96,7 @@ class _ToolStreamIter:
                 response=self._full_content,
                 total_tokens=pt + ct, prompt_tokens=pt, completion_tokens=ct,
                 duration=duration,
+                ttft=(first_token_time - start) if first_token_time else 0.0,
             )
             _logged = True
             yield {"type": "stats", "stats": {
@@ -124,6 +128,7 @@ class _ToolStreamIter:
                     response=self._full_content,
                     total_tokens=pt + ct, prompt_tokens=pt, completion_tokens=ct,
                     duration=duration,
+                    ttft=(first_token_time - start) if first_token_time else 0.0,
                     error="interrupted: 生成中断（客户端断开或提前取消）",
                 )
 

@@ -167,6 +167,7 @@ class ModelCallLogger:
                                         completion_tokens=data["completion_tokens"],
                                         duration=data["duration"],
                                         tokens_per_second=data.get("tokens_per_second", 0.0),
+                                        ttft=data.get("ttft", 0.0),
                                         error=data.get("error")
                                     )
                                     self.call_logs.append(log)

@@ -46,8 +46,25 @@ function Workbench() {
 
   // 会话
   const [sessions, setSessions] = useState([])
-  const [currentSessionId, setCurrentSessionId] = useState(null)
+  // 记住最近打开的会话：从管理页等其它路由返回工作台时恢复原会话，而不是新建
+  const sessionStoreKey = `mu:workbench:session:${user?.id || ''}`
+  const [currentSessionId, setCurrentSessionId] = useState(() => {
+    try {
+      return sessionStorage.getItem(sessionStoreKey) || null
+    } catch (e) {
+      return null
+    }
+  })
   const [loadingSessions, setLoadingSessions] = useState(true)
+
+  useEffect(() => {
+    try {
+      if (currentSessionId) sessionStorage.setItem(sessionStoreKey, currentSessionId)
+      else sessionStorage.removeItem(sessionStoreKey)
+    } catch (e) {
+      // 隐私模式下 sessionStorage 不可用时忽略
+    }
+  }, [currentSessionId, sessionStoreKey])
 
   // 消息
   const [messages, setMessages] = useState([])
@@ -118,10 +135,7 @@ function Workbench() {
     setMessages([])
   }
 
-  const selectSession = async (sessionId) => {
-    if (sessionId === currentSessionId) return
-    setCurrentSessionId(sessionId)
-    setMessages([])
+  const loadSessionMessages = async (sessionId) => {
     try {
       const result = await apiGet(`/chat/session/${sessionId}`)
       if (result.success && result.session) {
@@ -137,11 +151,28 @@ function Workbench() {
             return duration > 0 ? { ...m, duration_ms: duration } : m
           })
         )
+      } else {
+        // 会话已不存在（被删除等）：回到新建状态，避免停留在失效会话上
+        setCurrentSessionId(null)
+        setMessages([])
       }
     } catch (e) {
       console.error('加载会话消息失败:', e)
     }
   }
+
+  const selectSession = async (sessionId) => {
+    if (sessionId === currentSessionId) return
+    setCurrentSessionId(sessionId)
+    setMessages([])
+    await loadSessionMessages(sessionId)
+  }
+
+  // 首次挂载时恢复上次打开的会话（从管理页返回不新建会话）
+  useEffect(() => {
+    if (currentSessionId) loadSessionMessages(currentSessionId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const deleteSession = async (sessionId) => {
     try {
