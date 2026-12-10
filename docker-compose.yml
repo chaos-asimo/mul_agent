@@ -11,7 +11,7 @@ services:
     # 端口暴露模式：容器内应用监听 0.0.0.0:8888，映射到宿主机 8888
     # 访问地址：http://服务器IP:8888
     ports:
-      - "8888:8888"
+      - "8889:8888"
     # 把 shineyue.ai 打进容器内 /etc/hosts
     extra_hosts:
       - "shineyue.ai:10.0.87.165"
