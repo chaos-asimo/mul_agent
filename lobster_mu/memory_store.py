@@ -138,6 +138,8 @@ def _ensure_schema() -> None:
             conn.execute("ALTER TABLE mu_memories ADD COLUMN created_at TEXT")
         if "content_hash" not in cols:
             conn.execute("ALTER TABLE mu_memories ADD COLUMN content_hash TEXT")
+        if "source" not in cols:
+            conn.execute("ALTER TABLE mu_memories ADD COLUMN source TEXT DEFAULT 'auto'")
         conn.execute("UPDATE mu_memories SET created_at = timestamp WHERE created_at IS NULL")
         # content_hash 回填 + 精确去重：同 (user_id, type, 归一化内容) 只保留 id 最大（最新）一条
         rows = conn.execute("SELECT id, user_id, type, content FROM mu_memories").fetchall()
@@ -217,10 +219,12 @@ def extract_keywords(text: str, max_keywords: int = 8) -> list:
 
 
 def store(user_id: int, memory_type: str, content: str, keywords: list = None,
-          session_id: str = None, weight: float = 1.0) -> int:
+          session_id: str = None, weight: float = 1.0, source: str = "auto") -> int:
     """写入记忆。先按内容哈希精确去重，再按相似度近重复；命中则以新内容覆盖旧内容
     （修正而非强化）并封顶累加权重；SELECT→INSERT/UPDATE 在同一连接事务内完成，
-    降低并发重复插入概率；写入前后做 TTL 与容量清理。"""
+    降低并发重复插入概率；写入前后做 TTL 与容量清理。
+
+    source 标记来源：auto=对话/任务自动沉淀（默认），manual=用户手动添加。"""
     if memory_type not in ("short_term", "long_term"):
         raise ValueError("memory_type must be 'short_term' or 'long_term'")
     _ensure_schema()
@@ -274,8 +278,8 @@ def store(user_id: int, memory_type: str, content: str, keywords: list = None,
         try:
             cur = conn.execute(
                 "INSERT INTO mu_memories (user_id, type, content, keywords, session_id, weight, access_count,"
-                " timestamp, created_at, content_hash) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
-                (user_id, memory_type, content, kw_str, session_id, weight, now, now, chash),
+                " timestamp, created_at, content_hash, source) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                (user_id, memory_type, content, kw_str, session_id, weight, now, now, chash, source),
             )
             new_id = cur.lastrowid
             _fts_upsert(conn, new_id, fts_tok)
@@ -433,7 +437,7 @@ def list_memories(user_id: int, memory_type: str = None, limit: int = 100) -> li
 def add_memory(user_id: int, memory_type: str, content: str, session_id: str = None) -> int:
     return store(user_id, memory_type, content,
                  keywords=extract_keywords(content, max_keywords=8),
-                 session_id=session_id, weight=1.0)
+                 session_id=session_id, weight=1.0, source="manual")
 
 
 def delete_memory(user_id: int, memory_id: int) -> bool:

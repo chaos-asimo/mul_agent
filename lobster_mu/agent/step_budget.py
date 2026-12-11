@@ -88,6 +88,31 @@ def _complexity_to_steps(complexity: Optional[str]) -> Optional[int]:
     return {"simple": 3, "medium": 5, "complex": 7}.get((complexity or "").lower())
 
 
+_ENTITY_SPLIT = re.compile(r"[、,，;；]")
+
+
+def requires_planning(message: str, complexity: Optional[str] = None) -> bool:
+    """判断复杂任务是否需要强制先规划（P2）。
+
+    依据：复杂度分类结果、步骤连接词数量、并列实体数/枚举项数。
+    只有明确的多步/多实体任务才返回 True，避免给简单问答增加规划开销。
+    """
+    msg = (message or "").strip()
+    if not msg:
+        return False
+    if (complexity or "").lower() == "complex":
+        return True
+    if len(_MULTI_STEP.findall(msg)) >= 2:
+        return True
+    if _MULTI_STEP.search(msg) and len(msg) >= 40:
+        return True
+    # 实体数：顿号/逗号分隔的并列项，或枚举序号（①② / 1.）
+    entities = [x for x in _ENTITY_SPLIT.split(msg) if len(x.strip()) >= 2]
+    if len(entities) >= 4 or len(_ENUM.findall(msg)) >= 3:
+        return True
+    return False
+
+
 def _parse_json_answer(text: str) -> Optional[Dict[str, Any]]:
     """从模型输出中鲁棒提取 JSON 对象。"""
     if not text:

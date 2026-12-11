@@ -24,6 +24,24 @@ const KNOWN = [
     type: 'number',
     desc: '单次请求内 ReAct 循环上限，达到后强制输出当前结果',
   },
+  {
+    key: 'agent_self_critic',
+    label: '高风险结果自检',
+    type: 'bool',
+    desc: '开启后，本轮用过高风险工具时会额外做一次结果自检（多一次模型调用，成本较高）',
+  },
+  {
+    key: 'ctx_recent_window',
+    label: '上下文近期窗口条数',
+    type: 'number',
+    desc: '近期消息保留原文的条数，默认 10；更早历史压缩为摘要注入',
+  },
+  {
+    key: 'ctx_compress_threshold',
+    label: '上下文压缩触发阈值',
+    type: 'number',
+    desc: '窗口外未压缩消息累计达到该条数才触发一次摘要压缩，默认 20',
+  },
 ]
 
 function toBool(v) {

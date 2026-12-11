@@ -38,6 +38,11 @@ def emit_progress(event: Dict[str, Any]):
             pass
 
 
+def current_emitter():
+    """返回当前线程绑定的进度回调（已绑定函数，可在心跳等子线程中安全调用）。"""
+    return getattr(_PROGRESS_LOCAL, "emit", None)
+
+
 def register_sub_agent_cancel() -> str:
     """创建并注册一个子 Agent 取消事件，返回 cancel_token。"""
     token = uuid.uuid4().hex
@@ -55,23 +60,123 @@ def cancel_sub_agent(token: str) -> bool:
 
 
 @dataclass
+class ToolOutcome:
+    """结构化工具结果：把"是否成功"与"观察内容"分开，供 ReAct 循环直接判断与回灌。
+
+    成功返回 output，失败返回 error；artifacts 为可下载产物列表。
+    """
+    success: bool
+    output: str = ""
+    error: str = ""
+    artifacts: List[Dict[str, Any]] = field(default_factory=list)
+
+    def to_observation(self) -> str:
+        """转成回灌给模型的观察文本（产物链接按提示词要求原样保留）。"""
+        parts: List[str] = []
+        if self.output:
+            parts.append(self.output)
+        if self.error:
+            msg = self.error
+            if not msg.startswith(("失败", "错误", "异常")):
+                msg = f"失败：{msg}"
+            parts.append(msg)
+        if self.artifacts:
+            lines = ["【生成的文件】（请原样保留下面这些链接，方便用户直接点击打开/下载）"]
+            for f in self.artifacts:
+                lines.append(f"- [{f.get('original_name') or f.get('name')}]({f.get('download_url')})")
+            parts.append("\n".join(lines))
+        if parts:
+            return "\n".join(parts)
+        return "（已完成，无输出）" if self.success else "失败：工具执行未返回结果"
+
+
+@dataclass
 class ToolSpec:
     name: str
     description: str
     schema: Dict[str, Any]
-    executor: Callable[..., str]
+    executor: Callable[..., "ToolOutcome"]
     risk: str = "low"              # low / medium / high
     legacy_marker: str = ""        # 对应的旧标记（用于双轨过渡期的兼容提示）
     # HITL：medium 首次需确认；high 必须确认且仅管理员
     hitl_required: bool = False
+    # 模型选择工具时的判断依据：适用/不适用场景 + 示例参数（拼进 function description）
+    when_to_use: str = ""
+    when_not_to_use: str = ""
+    examples: List[Dict[str, Any]] = field(default_factory=list)
+
+
+# ---------- 参数校验（P1：schema 校验失败时把错误回灌给模型重试）----------
+
+_JSON_TYPES = {
+    "string": str,
+    "number": (int, float),
+    "integer": int,
+    "boolean": bool,
+    "object": dict,
+    "array": list,
+}
+
+
+def _coerce_args(schema: Dict[str, Any], args: Dict[str, Any]) -> None:
+    """常见模型错误的就地自愈：把 JSON 字符串形式的 object/array 参数解析为对象。"""
+    props = (schema or {}).get("properties") or {}
+    for key, spec in props.items():
+        if key not in args:
+            continue
+        val = args[key]
+        typ = (spec or {}).get("type")
+        if typ in ("object", "array") and isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+            except Exception:
+                continue
+            if (typ == "object" and isinstance(parsed, dict)) or (
+                    typ == "array" and isinstance(parsed, list)):
+                args[key] = parsed
+
+
+def validate_args(spec: ToolSpec, args: Any) -> Optional[str]:
+    """轻量参数校验：required 必填 + 顶层类型，返回错误文本；通过返回 None。
+
+    只拦截会直接导致执行器报错的明显问题，不做完整 JSON Schema 实现；
+    校验失败由循环回灌错误观察，允许模型修正参数后再试一次。
+    """
+    if not isinstance(args, dict):
+        return "参数必须是 JSON 对象"
+    _coerce_args(spec.schema, args)
+    schema = spec.schema or {}
+    props = schema.get("properties") or {}
+    for req in schema.get("required") or []:
+        val = args.get(req)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            return f"缺少必填参数 {req}"
+    for key, val in args.items():
+        if val is None:
+            continue
+        typ = (props.get(key) or {}).get("type")
+        expected = _JSON_TYPES.get(typ)
+        if not expected:
+            continue
+        # bool 是 int 的子类，数值类型需先排除布尔值误判
+        if typ in ("number", "integer") and isinstance(val, bool):
+            return f"参数 {key} 应为 {typ}"
+        if not isinstance(val, expected):
+            return f"参数 {key} 应为 {typ}"
+        if typ == "array":
+            item_t = ((props.get(key) or {}).get("items") or {}).get("type")
+            item_exp = _JSON_TYPES.get(item_t)
+            if item_exp and not all(isinstance(x, item_exp) for x in val):
+                return f"参数 {key} 的元素应为 {item_t}"
+    return None
 
 
 # ---------- 工具执行器（复用 chat_service / 各 service）----------
 
-def _exec_run_python_script(user_id: int, args: Dict[str, Any]) -> str:
+def _exec_run_python_script(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     task = args.get("task", "") or args.get("code", "")
     if not task:
-        return "失败：缺少 task 参数"
+        return ToolOutcome(False, error="缺少 task 参数")
     from lobster_mu import script_service
     try:
         def _status(payload):
@@ -90,10 +195,12 @@ def _exec_run_python_script(user_id: int, args: Dict[str, Any]) -> str:
             emit_progress(ev)
 
         emit_progress({"stage": "generating", "text": "正在让模型编写脚本…"})
-        code, name, desc = script_service.generate_script_code(task)
+        # 用已绑定的回调（而非线程本地查找），保证心跳子线程也能上报进度
+        code, name, desc = script_service.generate_script_code(
+            task, progress_cb=current_emitter())
         if not code:
             emit_progress({"stage": "error", "text": "脚本生成失败：未获得有效代码"})
-            return "脚本生成失败：未获得有效代码"
+            return ToolOutcome(False, error="脚本生成失败：未获得有效代码")
         # 把生成的脚本推给前端展示（截断保护，完整代码已在产物文件中）
         emit_progress({
             "stage": "script",
@@ -105,7 +212,7 @@ def _exec_run_python_script(user_id: int, args: Dict[str, Any]) -> str:
         syntax = script_service.check_script_syntax(code)
         if not syntax.get("success"):
             emit_progress({"stage": "error", "text": f"语法错误：{syntax.get('error', '未知错误')[:200]}"})
-            return f"脚本生成失败：语法错误 - {syntax.get('error', '未知错误')}"
+            return ToolOutcome(False, error=f"脚本生成失败：语法错误 - {syntax.get('error', '未知错误')}")
         script_service.save_script_to_file(user_id, name, code)
         script_service.create_script(user_id, name, code, description=desc, is_approved=True)
 
@@ -135,7 +242,8 @@ def _exec_run_python_script(user_id: int, args: Dict[str, Any]) -> str:
                 "text": f"执行出错，正在让模型修复脚本（第 {attempt + 1}/{max_fix_rounds} 次）…",
                 "error": err[:1000],
             })
-            fixed = script_service.fix_script_code(code, err or out[-2000:], task)
+            fixed = script_service.fix_script_code(
+                code, err or out[-2000:], task, progress_cb=current_emitter())
             if not fixed or fixed == code:
                 emit_progress({"stage": "output", "success": False, "output": out[:4000], "error": err})
                 break
@@ -153,30 +261,29 @@ def _exec_run_python_script(user_id: int, args: Dict[str, Any]) -> str:
             })
             script_service.save_script_to_file(user_id, name, code)
 
-        result_text = f"脚本《{name}》执行结果（成功: {res.get('success', True)}）：\n{out}\n{err}".strip()
-        # 把产物文件的真实下载链接回喂给模型，避免最终回答里只出现干巴巴的文件名
-        if gen_files:
-            link_lines = ["", "【生成的文件】（请原样保留下面这些链接，方便用户直接点击打开/下载）"]
-            for f in gen_files:
-                link_lines.append(f"- [{f.get('original_name') or f.get('name')}]({f.get('download_url')})")
-            result_text = result_text + "\n" + "\n".join(link_lines)
-        return result_text
+        # 产物文件以结构化字段返回，由循环统一拼成下载链接回灌给模型
+        return ToolOutcome(
+            success=bool(res.get("success", True)),
+            output=f"脚本《{name}》执行结果：\n{out}".strip(),
+            error=err,
+            artifacts=gen_files,
+        )
     except Exception as e:
         emit_progress({"stage": "error", "text": f"脚本执行失败：{str(e)[:300]}"})
-        return f"脚本执行失败：{str(e)[:500]}"
+        return ToolOutcome(False, error=f"脚本执行失败：{str(e)[:500]}")
 
 
-def _exec_delegate_agent(user_id: int, args: Dict[str, Any]) -> str:
+def _exec_delegate_agent(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     agent_name = args.get("agent", "")
     task = args.get("task", "")
     if not agent_name or not task:
-        return "失败：缺少 agent 或 task 参数"
+        return ToolOutcome(False, error="缺少 agent 或 task 参数")
     from lobster_mu import agent_store
     from lobster_mu.chat_service import _execute_sub_agent
     agents = agent_store.list_agents(user_id)
     target = next((a for a in agents if a.get("name") == agent_name), None)
     if not target:
-        return f"失败：未找到名为 {agent_name} 的 Agent"
+        return ToolOutcome(False, error=f"未找到名为 {agent_name} 的 Agent")
     # 注册可取消事件（若需取消可通过 cancel_sub_agent(token) 触发）
     cancel_token = register_sub_agent_cancel()
     cancel_event = _SUB_AGENT_CANCEL_EVENTS.get(cancel_token)
@@ -185,60 +292,60 @@ def _exec_delegate_agent(user_id: int, args: Dict[str, Any]) -> str:
     finally:
         _SUB_AGENT_CANCEL_EVENTS.pop(cancel_token, None)
     if not res.get("success"):
-        return f"子Agent {agent_name} 执行失败：{res.get('error', '')}"
+        return ToolOutcome(False, error=f"子Agent {agent_name} 执行失败：{res.get('error', '')}")
     suffix = "\n（已被用户取消，返回部分结果）" if res.get("cancelled") else ""
-    return (res.get("result") or "")[:8000] + suffix
+    return ToolOutcome(True, output=(res.get("result") or "")[:8000] + suffix)
 
 
-def _exec_call_mcp_tool(user_id: int, args: Dict[str, Any]) -> str:
+def _exec_call_mcp_tool(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     server = args.get("server", "")
     tool = args.get("tool", "")
     arguments = args.get("arguments", {}) or {}
     if not server or not tool:
-        return "失败：缺少 server 或 tool 参数"
+        return ToolOutcome(False, error="缺少 server 或 tool 参数")
     from lobster_mu import mcp_client
     res = mcp_client.call_tool(user_id, server, tool, arguments)
     if res.get("success"):
-        return (res.get("result") or "")[:20000]
-    return f"MCP 调用失败：{res.get('error', '未知错误')}"
+        return ToolOutcome(True, output=(res.get("result") or "")[:20000])
+    return ToolOutcome(False, error=f"MCP 调用失败：{res.get('error', '未知错误')}")
 
 
-def _exec_run_skill(user_id: int, args: Dict[str, Any]) -> str:
+def _exec_run_skill(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     skill_id = args.get("skill_id", "")
     params = args.get("params", {}) or {}
     if not skill_id:
-        return "失败：缺少 skill_id 参数"
+        return ToolOutcome(False, error="缺少 skill_id 参数")
     from lobster_mu import skill_store
     obj = skill_store.resolve(user_id, skill_id)
     if not obj:
-        return f"失败：未找到技能 {skill_id}"
+        return ToolOutcome(False, error=f"未找到技能 {skill_id}")
     try:
         result = skill_store.execute(user_id, skill_id, params)
         if isinstance(result, dict):
-            return (result.get("output") or result.get("result") or str(result))[:20000]
-        return str(result)[:20000]
+            return ToolOutcome(True, output=(result.get("output") or result.get("result") or str(result))[:20000])
+        return ToolOutcome(True, output=str(result)[:20000])
     except Exception as e:
-        return f"技能执行失败：{str(e)[:500]}"
+        return ToolOutcome(False, error=f"技能执行失败：{str(e)[:500]}")
 
 
-def _exec_generate_ppt(user_id: int, args: Dict[str, Any]) -> str:
+def _exec_generate_ppt(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     topic = args.get("topic") or args.get("title", "")
     if not topic:
-        return "失败：缺少 topic 参数"
+        return ToolOutcome(False, error="缺少 topic 参数")
     from lobster_mu import ppt_service
     try:
         result = ppt_service.generate_ppt(topic)
         if result.get("success"):
-            return f"PPT 已生成：{result.get('filename', '')}，下载地址：{result.get('download_url', '')}"
-        return f"PPT 生成失败：{result.get('error', '')}"
+            return ToolOutcome(True, output=f"PPT 已生成：{result.get('filename', '')}，下载地址：{result.get('download_url', '')}")
+        return ToolOutcome(False, error=f"PPT 生成失败：{result.get('error', '')}")
     except Exception as e:
-        return f"PPT 生成失败：{str(e)[:500]}"
+        return ToolOutcome(False, error=f"PPT 生成失败：{str(e)[:500]}")
 
 
-def _exec_web_search(user_id: int, args: Dict[str, Any]) -> str:
+def _exec_web_search(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     query = args.get("query", "")
     if not query:
-        return "失败：缺少 query 参数"
+        return ToolOutcome(False, error="缺少 query 参数")
     try:
         import concurrent.futures as cf
         from search.search_manager import SearchManager
@@ -248,7 +355,7 @@ def _exec_web_search(user_id: int, args: Dict[str, Any]) -> str:
         results = fut.result(timeout=15)
         pool.shutdown(wait=False)
         if not results:
-            return "未搜索到有效结果"
+            return ToolOutcome(True, output="未搜索到有效结果")
         lines = []
         for i, r in enumerate(results, 1):
             title = getattr(r, "title", "")
@@ -257,12 +364,12 @@ def _exec_web_search(user_id: int, args: Dict[str, Any]) -> str:
             if not url and not snippet:
                 continue
             lines.append(f"[{i}] {title}\n摘要: {snippet}\n来源: {url}")
-        return "\n\n".join(lines) if lines else "未搜索到有效结果"
+        return ToolOutcome(True, output="\n\n".join(lines) if lines else "未搜索到有效结果")
     except Exception as e:
-        return f"搜索失败：{str(e)[:200]}"
+        return ToolOutcome(False, error=f"搜索失败：{str(e)[:200]}")
 
 
-def _exec_update_plan(user_id: int, args: Dict[str, Any]) -> str:
+def _exec_update_plan(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     """更新计划并持久化到 mu_agent_plans；返回简要确认文本。"""
     import json
     from datetime import datetime
@@ -283,8 +390,8 @@ def _exec_update_plan(user_id: int, args: Dict[str, Any]) -> str:
         )
         conn.commit()
     except Exception as e:
-        return f"计划保存失败：{str(e)[:100]}"
-    return f"计划已更新：共 {len(steps)} 步"
+        return ToolOutcome(False, error=f"计划保存失败：{str(e)[:100]}")
+    return ToolOutcome(True, output=f"计划已更新：共 {len(steps)} 步")
 
 
 # ---------- 风险判定 ----------
@@ -317,6 +424,10 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         executor=_exec_run_python_script,
         risk="medium",
         legacy_marker="[NEED_SCRIPT]",
+        when_to_use="需要计算统计、数据处理、读写文件、生成 PDF/图表/压缩包、验证代码逻辑时",
+        when_not_to_use="只需常识性解释、简单口算、需要实时联网信息（用 web_search）、"
+                        "需要操作外部系统（用 call_mcp_tool）时",
+        examples=[{"task": "读取 data.csv，统计每个类别的销售额并画柱状图保存为 png"}],
     ),
     "delegate_agent": ToolSpec(
         name="delegate_agent",
@@ -328,6 +439,9 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         executor=_exec_delegate_agent,
         risk="low",
         legacy_marker="[AGENT_CALL]",
+        when_to_use="任务可拆分且已有对应专长的 Agent（写作/翻译/代码审查/数据分析），需要多角色产出时",
+        when_not_to_use="没有匹配名称的 Agent、任务很小可自己完成、子任务必须依赖当前会话细节时",
+        examples=[{"agent": "代码审查专家", "task": "审查 utils.py 中的并发问题并给出修改建议"}],
     ),
     "call_mcp_tool": ToolSpec(
         name="call_mcp_tool",
@@ -341,6 +455,9 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         risk="high",
         hitl_required=True,
         legacy_marker="[MCP_CALL]",
+        when_to_use="需要访问已配置 MCP 服务提供的外部系统数据或执行外部操作时",
+        when_not_to_use="没有对应 server/tool、内置工具即可完成、仅查询公开网页信息时",
+        examples=[{"server": "github", "tool": "search_repositories", "arguments": {"query": "react"}}],
     ),
     "run_skill": ToolSpec(
         name="run_skill",
@@ -352,6 +469,9 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         executor=_exec_run_skill,
         risk="medium",
         legacy_marker="[SKILL_CALL]",
+        when_to_use="用户已配置对应技能，且请求明确匹配该技能的说明/用途时",
+        when_not_to_use="技能列表中没有匹配项、用内置工具即可完成时",
+        examples=[{"skill_id": "image-gen", "params": {"prompt": "一只柯基在草地上奔跑"}}],
     ),
     "generate_ppt": ToolSpec(
         name="generate_ppt",
@@ -362,6 +482,9 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         executor=_exec_generate_ppt,
         risk="low",
         legacy_marker="[PPT_GEN]",
+        when_to_use="用户明确要求生成 PPT / 演示文稿 / 幻灯片文件时",
+        when_not_to_use="只需要文字大纲或要点罗列、需要复杂数据分析报告时",
+        examples=[{"topic": "2026 年 AI 行业趋势"}],
     ),
     "web_search": ToolSpec(
         name="web_search",
@@ -372,6 +495,9 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         executor=_exec_web_search,
         risk="low",
         legacy_marker="[WEB_SEARCH]",
+        when_to_use="需要最新/外部事实、新闻、价格、版本发布、文档链接，模型知识可能过时时",
+        when_not_to_use="纯计算、写作润色、常识问答、已有资料足以回答时",
+        examples=[{"query": "Python 3.13 新特性"}],
     ),
     "update_plan": ToolSpec(
         name="update_plan",
@@ -379,11 +505,32 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         schema={"type": "object", "properties": {
             "title": {"type": "string", "description": "计划标题"},
             "steps": {"type": "array", "items": {"type": "string"}, "description": "步骤描述列表"},
+            "completed": {"type": "array", "items": {"type": "integer"},
+                          "description": "已完成步骤的序号（从 1 开始），用于计划-执行一致性检查"},
         }, "required": ["steps"]},
         executor=_exec_update_plan,
         risk="low",
+        when_to_use="任务需要 2 步以上工具调用或用户要求分步骤完成时；复杂任务必须先调用本工具",
+        when_not_to_use="单步即可完成的小任务",
+        examples=[{"title": "竞品分析", "steps": ["搜索竞品资料", "整理对比表", "输出结论"],
+                   "completed": []}],
     ),
 }
+
+
+def _tool_description(spec: ToolSpec) -> str:
+    """把基础描述 + 适用/不适用场景 + 示例参数拼成 function description。"""
+    parts = [spec.description]
+    if spec.when_to_use:
+        parts.append(f"适用场景：{spec.when_to_use}")
+    if spec.when_not_to_use:
+        parts.append(f"不适用：{spec.when_not_to_use}")
+    if spec.examples:
+        try:
+            parts.append("示例参数：" + json.dumps(spec.examples, ensure_ascii=False))
+        except Exception:
+            parts.append(f"示例参数：{spec.examples}")
+    return "\n".join(p for p in parts if p)
 
 
 def get_tool_schema_list() -> List[Dict[str, Any]]:
@@ -394,7 +541,7 @@ def get_tool_schema_list() -> List[Dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": spec.name,
-                "description": spec.description,
+                "description": _tool_description(spec),
                 "parameters": spec.schema,
             },
         })

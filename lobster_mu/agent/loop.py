@@ -4,8 +4,8 @@
 设计要点：
 - 调用方传入已配置 tools 的 adapter；每轮调用 chat_stream_with_tools()
 - 流式正文直接通过 step_emit 回调转发（虚拟单流）
-- 工具执行结果以 role=tool 消息回灌
-- 终止：无 tool_calls 或达到 max_steps
+- 工具执行结果以 role=tool 消息回灌（结构化结果 + 观察预算裁剪）
+- 终止：无 tool_calls、达到 max_steps、或同一工具连续失败达阈值
 """
 import json
 import queue
@@ -15,6 +15,15 @@ from concurrent.futures import ThreadPoolExecutor, wait, TimeoutError as FutureT
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+# 观察预算：单条观察最多 8k 字符，整轮累计 24k 字符，超限压缩，避免上下文被工具输出挤爆
+OBS_SINGLE_LIMIT = 8000
+OBS_TOTAL_LIMIT = 24000
+# 失败升级：同一工具失败 2 次禁用该工具，3 次直接收尾
+TOOL_FAIL_DISABLE = 2
+TOOL_FAIL_FATAL = 3
+# 计划工具名称：复杂任务强制先规划、计划-执行一致性检查都依赖它
+PLAN_TOOL = "update_plan"
+
 
 @dataclass
 class ReActResult:
@@ -23,6 +32,10 @@ class ReActResult:
     tool_calls_count: int = 0
     truncated: bool = False
     token_stats: Dict[str, int] = field(default_factory=dict)
+    # 本轮是否用过高风险工具（供结果自检开关判断）
+    high_risk_used: bool = False
+    # 本轮关键工具观察摘要（任务结束后写入短期记忆）
+    key_observations: List[str] = field(default_factory=list)
 
 
 class ReActLoop:
@@ -42,6 +55,7 @@ class ReActLoop:
         max_steps: int = 3,
         on_status: Optional[Callable[[str], None]] = None,
         on_confirm: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
+        require_plan: bool = False,
     ):
         self.adapter = adapter
         self.tools = tools
@@ -49,6 +63,8 @@ class ReActLoop:
         self.user_id = user_id
         self.ctx = ctx
         self.max_steps = max_steps
+        # 复杂任务：强制先调用 update_plan 再执行其他工具
+        self.require_plan = require_plan
         # on_status 回调：把状态文本写入队列，由 run() 生成器消费并 yield 给前端
         self._status_queue: List[str] = []
         self.on_status = on_status or (lambda s: self._status_queue.append(s))
@@ -58,7 +74,25 @@ class ReActLoop:
         self.token_stats = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         # 工具执行过程事件队列（工作线程生产，run() 生成器消费后实时推给前端）
         self._progress_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
-        self._last_tool_results: List[str] = []
+        self._last_tool_results: List[Any] = []
+        # 当前执行计划（update_plan 写入，后续步骤回灌给模型）
+        self._plan: Optional[Dict[str, Any]] = None
+        # 计划中已标记完成的步骤序号（1 起）；_plan_completed_used 记录模型是否用过该字段
+        self._plan_completed: set = set()
+        self._plan_completed_used = False
+        self._plan_nudged = False
+        # 已成功执行的有效工具轮数（计划-执行一致性检查用）
+        self._executed_rounds = 0
+        # 重复动作检测：调用签名 -> 次数
+        self._call_counts: Dict[str, int] = {}
+        # 同一工具累计失败次数 / 已禁用工具
+        self._tool_fail_counts: Dict[str, int] = {}
+        self._disabled_tools: set = set()
+        # 已回灌观察的总字符数（观察预算用）
+        self._obs_chars = 0
+        # 结果自检标记 & 关键观察摘要
+        self._high_risk_used = False
+        self._key_obs: List[str] = []
 
     @classmethod
     def _user_tool_sem(cls, user_id: int) -> threading.BoundedSemaphore:
@@ -74,6 +108,93 @@ class ReActLoop:
         while self._status_queue:
             text = self._status_queue.pop(0)
             yield {"type": "status", "text": text}
+
+    def _fill_result(self, result: ReActResult, steps: int) -> None:
+        """统一回填运行结果字段（含自检标记与关键观察摘要）。"""
+        result.steps = steps
+        result.tool_calls_count = self.tool_calls_count
+        result.token_stats = self.token_stats
+        result.high_risk_used = self._high_risk_used
+        result.key_observations = list(self._key_obs)
+
+    def _should_nudge_plan(self, step: int) -> bool:
+        """是否需要做一次计划-执行一致性提醒（每个任务最多一次）。"""
+        if self._plan_nudged or not self.require_plan or not self._plan:
+            return False
+        steps = self._plan.get("steps") or []
+        if len(steps) < 2:
+            return False
+        if len(self._plan_completed) >= len(steps):
+            return False
+        # 模型用过 completed 就以其标记为准；未用过则退化为"执行轮数是否覆盖计划步数"
+        if not self._plan_completed_used and self._executed_rounds >= len(steps):
+            return False
+        if step + 1 >= self.max_steps:
+            return False
+        return True
+
+    def _active_tools(self) -> List[Dict[str, Any]]:
+        """过滤掉因连续失败被禁用的工具。"""
+        if not self._disabled_tools:
+            return self.tools
+        return [
+            t for t in self.tools
+            if (t.get("function") or {}).get("name") not in self._disabled_tools
+        ]
+
+    def _plan_block(self) -> str:
+        """当前计划的回灌文本：只在本次模型调用注入，不写入历史。"""
+        if not self._plan:
+            if self.require_plan:
+                return ("（系统提示：这是复杂任务，必须先调用 update_plan 制定分步计划，"
+                        "再调用其他工具执行；完成一步后可用 completed 标记已完成步骤。）")
+            return ""
+        steps = self._plan.get("steps") or []
+        if not steps:
+            return ""
+        lines = []
+        for i, s in enumerate(steps, 1):
+            mark = "✅" if i in self._plan_completed else "○"
+            lines.append(f"{mark} {i}. {s}")
+        return ("（系统提示：当前执行计划如下，请按计划推进，已完成的步骤不要重复执行；"
+                "每完成一步请再次调用 update_plan 并用 completed 标记已完成步骤的序号，"
+                "如需调整计划也可再次调用 update_plan）\n" + "\n".join(lines))
+
+    def _fit_observation(self, text: str) -> str:
+        """控制回灌观察的体积：单条超限截断，累计超预算后压缩为头尾片段。"""
+        text = text or ""
+        if len(text) > OBS_SINGLE_LIMIT:
+            head = OBS_SINGLE_LIMIT * 3 // 4
+            tail = OBS_SINGLE_LIMIT - head
+            text = text[:head] + "\n…（中间内容已省略）…\n" + text[-tail:]
+        if self._obs_chars + len(text) > OBS_TOTAL_LIMIT:
+            text = text[:1200] + "\n…（累计观察已超预算，仅保留关键片段）…\n" + text[-400:]
+        self._obs_chars += len(text)
+        return text
+
+    @staticmethod
+    def _call_key(name: str, args: Dict[str, Any]) -> str:
+        """工具调用签名：用于识别完全相同参数导致的重复动作。"""
+        try:
+            return f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
+        except Exception:
+            return f"{name}:{args}"
+
+    def _final_summary(self, working: List[Dict[str, Any]]):
+        """不带工具的收尾总结：要求模型基于已有观察给出结论，避免半成品输出。"""
+        prompt = ("（系统提示：本轮任务现在必须结束，不要再调用任何工具。"
+                  "请基于以上已有结果直接给出最终回答：已完成什么、未完成什么、原因及建议。）")
+        messages = list(working) + [{"role": "user", "content": prompt}]
+        try:
+            for chunk in self.adapter.chat_stream(messages):
+                if not isinstance(chunk, str) or not chunk:
+                    continue
+                s = chunk.lstrip()
+                if s.startswith('{"__stats__') or s.startswith('{"__think__'):
+                    continue
+                yield {"type": "content", "content": chunk}
+        except Exception as e:
+            yield {"type": "content", "content": f"\n\n⚠️ 收尾总结失败：{str(e)[:200]}\n"}
 
     @staticmethod
     def _needs_confirm(spec, args: Dict[str, Any]) -> bool:
@@ -159,6 +280,9 @@ class ReActLoop:
 
         for step in range(self.max_steps):
             yield {"type": "status", "text": f"第 {step + 1}/{self.max_steps} 步思考中…"}
+            # 单步耗时/token 计量（P1：trace 补全）
+            _step_t0 = time.time()
+            _tok_before = int(self.token_stats.get("total_tokens", 0) or 0)
 
             # 错误恢复：连续失败 ≥2 次时注入 retry_hint
             if consecutive_failures >= 2:
@@ -167,28 +291,48 @@ class ReActLoop:
                 working.append({"role": "user", "content": hint})
                 consecutive_failures = 0
 
+            # 计划回灌：仅在本次调用注入，不写入历史，避免上下文无限累积
+            call_messages = working
+            plan_block = self._plan_block()
+            if plan_block:
+                call_messages = working + [{"role": "user", "content": plan_block}]
+
+            # 已禁用工具（连续失败）从本轮可用工具中剔除；全部禁用则直接收尾
+            active_tools = self._active_tools()
+            if self.tools and not active_tools:
+                yield {"type": "status", "text": "可用工具均已失败禁用，正在整理结论…"}
+                for ev in self._final_summary(working):
+                    if ev.get("type") == "content":
+                        final_text += ev.get("content", "")
+                    yield ev
+                result.final_text = final_text
+                self._fill_result(result, step)
+                yield {"type": "done", "result": result}
+                return
+
             try:
-                resp = self.adapter.chat_stream_with_tools(working, self.tools, include_reasoning=True)
+                resp = self.adapter.chat_stream_with_tools(call_messages, active_tools, include_reasoning=True)
             except TypeError:
                 # 适配器不支持 include_reasoning 参数时退回普通调用
-                resp = self.adapter.chat_stream_with_tools(working, self.tools)
+                resp = self.adapter.chat_stream_with_tools(call_messages, active_tools)
             except Exception as e:
                 yield {"type": "content", "content": f"\n⚠️ 模型调用失败：{str(e)[:200]}\n"}
                 result.final_text = final_text
-                result.steps = step
-                result.tool_calls_count = self.tool_calls_count
+                self._fill_result(result, step)
                 yield {"type": "done", "result": result}
                 return
 
             # 边读边 yield content 事件，实现真正的流式输出。
             # 流结束后检查 tool_calls：有工具调用时把已发的 content 标记为 thinking（前端修正）
             content_chunks: List[str] = []
+            reasoning_chunks: List[str] = []
             for chunk in resp:
                 kind = chunk.get("type") if isinstance(chunk, dict) else None
                 if kind == "reasoning":
                     # 思考模型的推理过程：作为 thinking 事件推给前端折叠展示
                     rc = chunk.get("content", "")
                     if rc:
+                        reasoning_chunks.append(rc)
                         yield {"type": "thinking", "content": rc}
                 elif kind == "content":
                     txt = chunk.get("content", "")
@@ -208,13 +352,28 @@ class ReActLoop:
                 yield {"type": "reclassify", "from": "content", "to": "thinking"}
             text_so_far = "".join(content_chunks)
             final_text += text_so_far
-            log_trace(self.user_id, session_id, step + 1, "assistant", content=text_so_far[:2000])
+            # 单步耗时/token 与推理摘要一并落 trace，便于回溯模型当步决策依据
+            _step_ms = int((time.time() - _step_t0) * 1000)
+            _step_tokens = int(self.token_stats.get("total_tokens", 0) or 0) - _tok_before
+            log_trace(self.user_id, session_id, step + 1, "assistant", content=text_so_far[:2000],
+                      reasoning="".join(reasoning_chunks)[:1500],
+                      duration_ms=_step_ms, tokens=_step_tokens)
 
             if not tool_calls:
+                # 计划-执行一致性检查（仅复杂任务、仅一次）：计划还有步骤未完成且执行轮数不足时，
+                # 先让模型自查是否遗漏，避免直接交付半成品；确认完成则下一轮直接终答。
+                if self._should_nudge_plan(step):
+                    self._plan_nudged = True
+                    # 已输出的"过早结论"折叠为思考过程，避免前端出现两段终答
+                    if text_so_far.strip():
+                        yield {"type": "reclassify", "from": "content", "to": "thinking"}
+                    yield {"type": "status", "text": "正在核对计划完成情况…"}
+                    working.append({"role": "user", "content": (
+                        "（系统提示：你制定的计划中仍有步骤未标记完成。若确实都已完成，请直接给出最终回答；"
+                        "若还有未完成步骤，请继续执行，或在 update_plan 的 completed 中标记已完成步骤序号。）")})
+                    continue
                 result.final_text = final_text
-                result.steps = step + 1
-                result.tool_calls_count = self.tool_calls_count
-                result.token_stats = self.token_stats
+                self._fill_result(result, step + 1)
                 yield {"type": "done", "result": result}
                 return
 
@@ -272,35 +431,95 @@ class ReActLoop:
             yield from self._flush_status()
 
             step_all_failed = True
+            fatal_tool = ""
+            round_effective = False
             for tc, obs in zip(tool_calls, observations):
                 name = tc.get("name", "")
                 args = tc.get("arguments", "")
-                is_failure = any(k in obs for k in ("异常", "失败", "未确认", "未知工具", "错误", "未找到", "缺少"))
+                ok = bool(getattr(obs, "success", True))
+                obs_text = obs.to_observation() if hasattr(obs, "to_observation") else str(obs)
+                # 工具参数完整落 trace（含脚本代码等），便于事后复盘模型实际下发的参数
                 log_trace(self.user_id, session_id, step + 1, "tool", tool_name=name,
-                          arguments=args, content=obs[:2000], status="fail" if is_failure else "ok")
-                if not is_failure:
+                          arguments=args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+                          content=obs_text[:2000], status="ok" if ok else "fail")
+                if ok:
                     step_all_failed = False
-                # update_plan 工具：向前端推送计划事件
-                if name == "update_plan" and not is_failure:
+                    self._tool_fail_counts.pop(name, None)
+                    if name != PLAN_TOOL:
+                        round_effective = True
+                    # 关键观察摘要：本轮成功后留存，任务结束写入短期记忆
+                    if name != PLAN_TOOL and len(self._key_obs) < 3:
+                        brief = " ".join(obs_text.split())[:300]
+                        if brief:
+                            self._key_obs.append(f"[{name}] {brief}")
+                    # 高风险工具被实际执行 → 标记供结果自检判断
+                    spec = self.registry.get(name)
+                    if spec is not None:
+                        try:
+                            _a = json.loads(args) if isinstance(args, str) else (args or {})
+                        except Exception:
+                            _a = {}
+                        if self._needs_confirm(spec, _a):
+                            self._high_risk_used = True
+                else:
+                    cnt = self._tool_fail_counts.get(name, 0) + 1
+                    self._tool_fail_counts[name] = cnt
+                    if cnt >= TOOL_FAIL_FATAL:
+                        fatal_tool = name
+                    elif cnt >= TOOL_FAIL_DISABLE and name not in self._disabled_tools:
+                        self._disabled_tools.add(name)
+                        yield {"type": "status", "text": f"工具 {name} 连续失败，后续步骤不再使用"}
+                # update_plan 工具：保存计划并回灌给后续步骤，同时推前端步骤条
+                if name == PLAN_TOOL and ok:
                     try:
                         a = json.loads(args) if isinstance(args, str) else (args or {})
-                        yield {"type": "plan", "title": a.get("title", "执行计划"),
-                               "steps": a.get("steps", [])}
+                        steps = a.get("steps", []) or []
+                        self._plan = {"title": a.get("title", "执行计划"), "steps": steps}
+                        # completed 只在模型显式提供时覆盖，避免只更新步骤时清空已完成进度
+                        if "completed" in a:
+                            self._plan_completed_used = True
+                            parsed_done = set()
+                            for x in (a.get("completed") or []):
+                                try:
+                                    parsed_done.add(int(x))
+                                except (TypeError, ValueError):
+                                    pass
+                            self._plan_completed = parsed_done
+                        yield {"type": "plan", "title": self._plan["title"], "steps": steps}
                     except Exception:
                         pass
                 working.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id") or f"{name}-{self.tool_calls_count}",
-                    "content": obs[:20000],
+                    "content": self._fit_observation(obs_text),
                 })
+            if round_effective:
+                self._executed_rounds += 1
+
+            # 失败升级：同一工具连续失败达阈值，停止重试直接收尾
+            if fatal_tool:
+                yield {"type": "status",
+                       "text": f"工具 {fatal_tool} 连续失败 {TOOL_FAIL_FATAL} 次，停止重试，正在整理结论…"}
+                for ev in self._final_summary(working):
+                    if ev.get("type") == "content":
+                        final_text += ev.get("content", "")
+                    yield ev
+                result.final_text = final_text
+                self._fill_result(result, step + 1)
+                yield {"type": "done", "result": result}
+                return
 
             consecutive_failures = consecutive_failures + 1 if step_all_failed and observations else 0
 
+        # 步数耗尽：强制做一次不带工具的收尾总结，避免直接把半成品甩给用户
+        yield {"type": "status", "text": "已达到最大步数，正在整理已完成的结论…"}
+        for ev in self._final_summary(working):
+            if ev.get("type") == "content":
+                final_text += ev.get("content", "")
+            yield ev
         result.final_text = final_text + "\n\n⚠️ 已达到最大执行步数，结果可能不完整。"
-        result.steps = self.max_steps
-        result.tool_calls_count = self.tool_calls_count
         result.truncated = True
-        result.token_stats = self.token_stats
+        self._fill_result(result, self.max_steps)
         yield {"type": "done", "result": result}
 
     def _drain_progress(self):
@@ -324,7 +543,9 @@ class ReActLoop:
         if not tool_calls:
             return
 
-        results: List[Optional[str]] = [None] * len(tool_calls)
+        from lobster_mu.agent.tool_registry import ToolOutcome, validate_args
+
+        results: List[Any] = [None] * len(tool_calls)
         parsed: List[Dict[str, Any]] = []
         for tc in tool_calls:
             raw = tc.get("arguments", "{}")
@@ -338,11 +559,37 @@ class ReActLoop:
         for i, p in enumerate(parsed):
             spec = self.registry.get(p["name"])
             if not spec:
-                results[i] = f"未知工具：{p['name']}"
+                results[i] = ToolOutcome(False, error=f"未知工具：{p['name']}")
+                continue
+            # 已因连续失败被禁用的工具：不再真正执行，避免反复烧步数
+            if p["name"] in self._disabled_tools:
+                results[i] = ToolOutcome(
+                    False, error=f"工具 {p['name']} 已因连续失败被禁用，请改用其他工具或直接回答")
+                continue
+            # 强制规划：复杂任务在首次制定计划前只允许调用 update_plan
+            if self.require_plan and self._plan is None and p["name"] != PLAN_TOOL:
+                results[i] = ToolOutcome(
+                    False,
+                    error=f"这是复杂任务，请先调用 {PLAN_TOOL} 制定分步计划，再执行其他工具")
+                continue
+            # 参数 schema 校验：失败不执行，把错误回灌让模型修正参数后重试
+            _verr = validate_args(spec, p["args"])
+            if _verr:
+                results[i] = ToolOutcome(
+                    False, error=f"参数校验未通过：{_verr}。请修正参数后重试。")
+                continue
+            # 重复动作检测：相同工具 + 相同参数且上次成功时跳过执行，避免 ReAct 死循环烧步数
+            key = self._call_key(p["name"], p["args"])
+            if self._call_counts.get(key):
+                results[i] = ToolOutcome(
+                    True,
+                    output=(f"⚠️ 该工具（{p['name']}）已用完全相同的参数成功执行过，"
+                            "本次重复调用已跳过。请基于上一步的观察继续，或改用其他方法。"),
+                )
                 continue
             if self._needs_confirm(spec, p["args"]):
                 if not tool_calls[i].get("_approved", False):
-                    results[i] = f"用户未确认执行工具 {p['name']}，已跳过"
+                    results[i] = ToolOutcome(True, output=f"用户未确认执行工具 {p['name']}，已跳过")
 
         # 分组：low 且未确认跳过的 → 并行；其余 → 串行
         low_indices = [
@@ -360,7 +607,7 @@ class ReActLoop:
         for i in low_indices:
             spec = self.registry[parsed[i]["name"]]
             if not user_sem.acquire(timeout=5):
-                results[i] = f"工具 {spec.name} 资源繁忙，已跳过"
+                results[i] = ToolOutcome(True, output=f"工具 {spec.name} 资源繁忙，已跳过，请稍后重试")
                 continue
             self.tool_calls_count += 1
             self.on_status(f"执行工具 {spec.name}…")
@@ -409,13 +656,29 @@ class ReActLoop:
 
         self._last_tool_results = [r if r is not None else "" for r in results]
 
-    def _safe_exec(self, spec, args: Dict[str, Any], user_sem) -> str:
-        from lobster_mu.agent.tool_registry import set_progress_emitter, clear_progress_emitter
+        # 只记录成功执行过的调用签名：失败结果允许模型用相同参数重试一次
+        for i, p in enumerate(parsed):
+            if getattr(results[i], "success", False):
+                key = self._call_key(p["name"], p["args"])
+                self._call_counts[key] = self._call_counts.get(key, 0) + 1
+
+    def _safe_exec(self, spec, args: Dict[str, Any], user_sem):
+        from lobster_mu.agent.tool_registry import (
+            ToolOutcome, set_progress_emitter, clear_progress_emitter,
+        )
         set_progress_emitter(self._progress_queue.put)
         try:
-            return spec.executor(self.user_id, args)
+            out = spec.executor(self.user_id, args)
+            if isinstance(out, ToolOutcome):
+                return out
+            # 兼容旧执行器：字符串结果按前缀/异常字样判断成败
+            text = str(out)
+            failed = text.startswith(("失败", "错误", "❌")) or "执行异常" in text[:40]
+            if failed:
+                return ToolOutcome(False, error=text)
+            return ToolOutcome(True, output=text)
         except Exception as e:
-            return f"工具 {spec.name} 执行异常：{str(e)[:300]}"
+            return ToolOutcome(False, error=f"工具 {spec.name} 执行异常：{str(e)[:300]}")
         finally:
             clear_progress_emitter()
             if user_sem is not None:

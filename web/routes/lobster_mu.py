@@ -3363,19 +3363,40 @@ async def admin_knowledge_reindex(mode: str = "sync", admin: dict = Depends(requ
 
 @router.get("/admin/model-speed")
 async def admin_model_speed(apply: int = 0, admin: dict = Depends(require_admin)):
-    """管理员查看各模型首字输出速度（TTFT）排名；?apply=1 时立即切换默认模型到最快"""
-    from llm.model_speed_stats import get_model_speed_ranking, apply_fastest_default
+    """管理员查看各模型首字输出速度（TTFT）排名；?apply=1 时清除手动指定并立即切换到最快"""
+    from llm.model_speed_stats import (
+        get_model_speed_ranking, apply_fastest_default,
+        get_manual_default, clear_manual_default,
+    )
     from models.model_manager import ModelManager
     ranking = get_model_speed_ranking()
     mm = ModelManager()
     text_models = [m for m in mm.get_all() if m.api_key and m.model_type == "text"]
     current_default = text_models[0].model_name if text_models else None
-    switched_to = apply_fastest_default() if apply else None
+    switched_to = None
+    if apply:
+        clear_manual_default()  # “立即切换到最快” = 回到自动模式
+        switched_to = apply_fastest_default()
     return {"success": True, "data": {
         "ranking": ranking,
         "current_default": current_default,
+        "manual_default": get_manual_default(),
+        "text_models": [{"model_name": m.model_name, "name": m.name} for m in text_models],
         "switched_to": switched_to,
     }}
+
+
+@router.post("/admin/model-speed/default")
+async def admin_set_default_model(body: dict, admin: dict = Depends(require_admin)):
+    """管理员手动指定默认模型：model_name 为空时取消手动指定、恢复自动选最快"""
+    from llm.model_speed_stats import set_manual_default, get_manual_default, clear_manual_default
+    model_name = (body or {}).get("model_name") or ""
+    if not model_name:
+        clear_manual_default()
+        return {"success": True, "data": {"manual_default": None}}
+    if not set_manual_default(model_name):
+        return {"success": False, "error": "模型不存在、未配置 API Key 或不是文本模型"}
+    return {"success": True, "data": {"manual_default": get_manual_default()}}
 
 
 @router.get("/admin/usage-ranking")

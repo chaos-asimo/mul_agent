@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowLeft, RefreshCw, Zap, Gauge, Trophy } from 'lucide-react'
-import { apiGet } from '../api/client'
+import { ArrowLeft, RefreshCw, Zap, Gauge, Trophy, Check } from 'lucide-react'
+import { apiGet, apiPost } from '../api/client'
 import ThemeSwitcher from '../components/ThemeSwitcher'
 
 function AdminModelSpeed() {
@@ -9,13 +9,17 @@ function AdminModelSpeed() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [applying, setApplying] = useState(false)
+  const [selected, setSelected] = useState('')
+  const [saving, setSaving] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
       const result = await apiGet('/admin/model-speed')
-      setData(result.data || result)
+      const d = result.data || result
+      setData(d)
+      setSelected(d.current_default || '')
     } catch (e) {
       setError(e.message || '加载失败')
     } finally {
@@ -38,8 +42,39 @@ function AdminModelSpeed() {
     }
   }
 
+  const handleSetDefault = async () => {
+    if (!selected || selected === currentDefault) return
+    setSaving(true)
+    setError('')
+    try {
+      const result = await apiPost('/admin/model-speed/default', { model_name: selected })
+      if (result.success === false) throw new Error(result.error || '设置失败')
+      await load()
+    } catch (e) {
+      setError(e.message || '设置失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleAuto = async () => {
+    setSaving(true)
+    setError('')
+    try {
+      const result = await apiPost('/admin/model-speed/default', { model_name: '' })
+      if (result.success === false) throw new Error(result.error || '恢复失败')
+      await load()
+    } catch (e) {
+      setError(e.message || '恢复失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const ranking = data?.ranking || []
   const currentDefault = data?.current_default
+  const manualDefault = data?.manual_default
+  const textModels = data?.text_models || []
 
   return (
     <div className="min-h-screen t-bg-app t-text">
@@ -50,7 +85,7 @@ function AdminModelSpeed() {
           </Link>
           <div>
             <h1 className="text-base font-semibold">模型速度排名</h1>
-            <p className="text-[11px] t-text-faint">按首字输出耗时（TTFT）升序，自动选最快为默认模型</p>
+            <p className="text-[11px] t-text-faint">按首字输出耗时（TTFT）升序；可手动指定默认模型，未指定时每小时自动选最快</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -72,17 +107,53 @@ function AdminModelSpeed() {
         {error && <div className="mb-3 p-3 t-bg-danger-soft border t-border-danger rounded-lg t-text-danger text-sm">{error}</div>}
 
         {/* 当前默认模型 */}
-        <div className="flex items-center gap-3 p-4 t-bg-panel border t-border rounded-xl mb-4">
-          <div className="w-10 h-10 rounded-lg t-bg-accent text-white flex items-center justify-center">
-            <Trophy className="w-5 h-5" />
+        <div className="p-4 t-bg-panel border t-border rounded-xl mb-4">
+          <div className="flex items-center gap-3 flex-wrap">
+            <div className="w-10 h-10 rounded-lg t-bg-accent text-white flex items-center justify-center">
+              <Trophy className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="text-xs t-text-muted flex items-center gap-2">
+                当前默认模型
+                <span className={`text-[10px] px-1.5 py-0.5 rounded ${manualDefault ? 't-bg-input t-text-2' : 't-bg-accent-soft t-text-accent'}`}>
+                  {manualDefault ? '手动指定' : '自动选最快'}
+                </span>
+              </div>
+              <div className="text-lg font-semibold">{currentDefault || '—'}</div>
+            </div>
+            <div className="ml-auto flex items-center gap-2">
+              <select
+                value={selected}
+                onChange={(e) => setSelected(e.target.value)}
+                className="px-2 py-1.5 text-xs rounded-lg border t-border-strong t-bg-input t-text"
+              >
+                {textModels.length === 0 && <option value="">暂无可选模型</option>}
+                {textModels.map((m) => (
+                  <option key={m.model_name} value={m.model_name}>
+                    {m.name ? `${m.name}（${m.model_name}）` : m.model_name}
+                  </option>
+                ))}
+              </select>
+              <button onClick={handleSetDefault}
+                disabled={saving || !selected || selected === currentDefault}
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs rounded-lg t-bg-accent text-white t-hover-accent disabled:opacity-50"
+                title="手动指定后，每小时自动选最快不会再覆盖">
+                <Check className="w-3.5 h-3.5" />
+                设为默认
+              </button>
+              {manualDefault && (
+                <button onClick={handleAuto} disabled={saving}
+                  className="px-3 py-1.5 text-xs rounded-lg border t-border-strong t-text-2 t-hover-card disabled:opacity-50">
+                  恢复自动
+                </button>
+              )}
+            </div>
           </div>
-          <div>
-            <div className="text-xs t-text-muted">当前默认模型</div>
-            <div className="text-lg font-semibold">{currentDefault || '—'}</div>
-          </div>
-          <div className="ml-auto text-[11px] t-text-faint text-right leading-relaxed">
-            后台每小时自动重算并切换<br />启动 5 分钟后首次执行
-          </div>
+          <p className="mt-2 text-[11px] t-text-faint">
+            {manualDefault
+              ? `已手动指定「${manualDefault}」，每小时自动选最快不会覆盖它；点“立即切换到最快”可回到自动模式`
+              : '未手动指定时，后台每小时自动把默认模型切换为最快；启动 5 分钟后首次执行'}
+          </p>
         </div>
 
         {data?.switched_to && (

@@ -1095,6 +1095,39 @@ def _gen_followup_suggestions(adapter, user_msg: str, assistant_resp: str) -> Li
         return []
 
 
+def _self_critic_enabled() -> bool:
+    """结果自检开关（mu_config: agent_self_critic，默认关闭，避免额外调用成本）。"""
+    try:
+        return str(db_get_config("agent_self_critic", "false")).lower() in ("1", "true", "yes")
+    except Exception:
+        return False
+
+
+def _self_critic_check(adapter, user_msg: str, answer: str) -> str:
+    """高风险任务的结果自检：复核回答是否完整、是否与工具结果冲突。
+
+    只在开关开启且本轮用过高风险工具时调用；发现明显问题时返回简短自检段落，
+    无问题或任何异常一律返回空串，绝不影响主回答。"""
+    try:
+        if not answer or len(answer.strip()) < 20:
+            return ""
+        sys_p = (
+            "你是结果自检员。请检查助手回答是否完整回应用户请求、是否存在与事实或工具执行结果"
+            "明显冲突的结论、是否遗漏关键风险提示。若没有明显问题，只输出 PASS；"
+            "若有问题，输出不超过 3 条中文要点（每行以 '- ' 开头），不要复述回答。"
+        )
+        usr_p = f"用户请求：{(user_msg or '').strip()[:600]}\n\n助手回答：{answer.strip()[:2500]}"
+        resp = adapter.chat(adapter.create_prompt(sys_p, usr_p, []))
+        text = resp.get("content", "") if isinstance(resp, dict) else (
+            getattr(resp, "content", "") or "")
+        text = (text or "").strip()
+        if not text or text.upper().lstrip().startswith("PASS"):
+            return ""
+        return "🔍 结果自检：\n" + text[:600]
+    except Exception:
+        return ""
+
+
 # ============ 三层配额：全局闸 / 每用户闸 / 会话锁 ============
 # 全局聊天并发上限：单进程内所有用户共享，防止长任务打满线程池
 _GLOBAL_CHAT_MAX = max(1, int(os.environ.get("MU_GLOBAL_CHAT_MAX", "8")))
@@ -1897,7 +1930,7 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                     # 步数预算按本次任务内容动态决定：每用户每任务独立（缓存键=user_id+内容哈希），
                     # 全局配置仅作为 [min, max] 硬边界钳制，不再固定一个值。优先轻量模型分类，
                     # 失败/超时/未配置自动降级为启发式，绝不阻塞主流程。
-                    from lobster_mu.agent.step_budget import resolve_max_steps
+                    from lobster_mu.agent.step_budget import resolve_max_steps, requires_planning
                     _lo = int(db_get_config("agent_min_steps", "2") or "2")
                     _hi = int(db_get_config("agent_max_steps", "8") or "8")
                     _cheap_model = db_get_config("agent_cheap_model", "") or ""
@@ -1922,7 +1955,11 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                     # 注意：不可命名为 tools，会遮蔽模块级 tools 导入
                     tool_schemas = get_tool_schema_list()
                     ctx_local = {"user_id": user_id, "session_id": session_id}
-                    loop = ReActLoop(adapter, tool_schemas, TOOL_REGISTRY, user_id, ctx_local, max_steps=max_steps)
+                    # 复杂任务强制先规划：由复杂度分类 + 步骤词/实体数启发式决定
+                    _require_plan = requires_planning(
+                        request.message, _budget_meta.get("complexity"))
+                    loop = ReActLoop(adapter, tool_schemas, TOOL_REGISTRY, user_id, ctx_local,
+                                     max_steps=max_steps, require_plan=_require_plan)
 
                     # 标记模式的说明仍留在 system prompt 中，这里追加最高优先级指令消解冲突
                     _react_directive = REACT_TOOL_DIRECTIVE
@@ -2005,6 +2042,7 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                                 'output': evt.get("output", ""),
                                 'error': evt.get("error", ""),
                                 'files': evt.get("files", []),
+                                'draft': evt.get("draft", ""),
                                 'stage_success': evt.get("success", None),
                             }) + "\n\n"
                         elif etype == "reclassify":
@@ -2036,6 +2074,16 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                         # 会话结束兜底：回复末尾补齐本轮产物中模型未引用的"下载地址 + 在线预览"链接
                         _react_saved = script_service.strip_invalid_download_links(
                             user_id, _strip_think_tags(full_response))
+                        # P2：高风险任务结果自检（开关 agent_self_critic，默认关闭，避免额外成本）
+                        if (_self_critic_enabled() and react_result is not None
+                                and getattr(react_result, "high_risk_used", False)):
+                            _review = _self_critic_check(adapter, request.message, _react_saved)
+                            if _review:
+                                _react_saved = _react_saved.rstrip() + "\n\n" + _review
+                                yield "data: " + json.dumps({
+                                    'success': True, 'content': "\n\n" + _review + "\n",
+                                    'session_id': session_id,
+                                }) + "\n\n"
                         _lk = _final_file_links_block(_react_saved)
                         if _lk:
                             _react_saved = _react_saved.rstrip() + "\n\n" + _lk
@@ -2046,6 +2094,16 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                             session_store.append_message(user_id, session_id, "assistant", _react_saved,
                                                          model_name=getattr(adapter, "model_name", None),
                                                          token_stats=token_stats)
+                        # P1：任务结束后把本轮关键工具观察写入短期记忆（source=auto，沿用内容去重）
+                        try:
+                            if _react_saved.strip() and react_result is not None:
+                                for _o in (getattr(react_result, "key_observations", None) or [])[:3]:
+                                    memory_store.store(
+                                        user_id, 'short_term', f"任务观察: {_o}",
+                                        keywords=memory_store.extract_keywords(_o, max_keywords=6),
+                                        session_id=session_id, weight=1.0, source='auto')
+                        except Exception as _me:
+                            print(f"[DEBUG] ReAct 记忆保存失败（已忽略）: {_me}")
                         done_event = {'success': True, 'content': '', 'session_id': session_id, 'done': True,
                                       'model_name': adapter.model_name, 'token_stats': token_stats}
                         # ReAct 路径独立 return，需自行生成启发式追问（失败/为空则省略）
@@ -2195,7 +2253,37 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                 yield "data: " + json.dumps({'success': True, 'content': '\n\n🔧 检测到需要编写脚本完成任务，正在生成...\n', 'session_id': session_id}) + "\n\n"
                 yield "data: " + json.dumps({'success': True, 'session_id': session_id, 'type': 'status', 'text': '📝 正在生成脚本代码...'}) + "\n\n"
 
-                script_code, script_name, script_desc = script_service.generate_script_code(script_task)
+                # 生成期间实时推送进度（流式片段 + 3 秒心跳），避免长时间只显示静止提示
+                import queue as _queue
+                import threading as _threading
+
+                _progress_q: "_queue.Queue[dict]" = _queue.Queue()
+                _gen_holder: dict = {}
+
+                def _gen_script_thread():
+                    try:
+                        _gen_holder["res"] = script_service.generate_script_code(
+                            script_task, progress_cb=_progress_q.put)
+                    except Exception as _e:
+                        _gen_holder["err"] = _e
+
+                _gen_thread = _threading.Thread(target=_gen_script_thread, daemon=True)
+                _gen_thread.start()
+                while _gen_thread.is_alive() or not _progress_q.empty():
+                    try:
+                        _pev = _progress_q.get(timeout=0.4)
+                    except _queue.Empty:
+                        continue
+                    yield "data: " + json.dumps({
+                        'success': True,
+                        'session_id': session_id,
+                        'type': 'tool_progress',
+                        'stage': _pev.get('stage', ''),
+                        'text': _pev.get('text', ''),
+                        'draft': _pev.get('draft', ''),
+                    }) + "\n\n"
+                _gen_thread.join()
+                script_code, script_name, script_desc = _gen_holder.get("res") or (None, None, None)
                 if script_code:
                     yield "data: " + json.dumps({'success': True, 'session_id': session_id, 'type': 'status', 'text': '✅ 脚本生成完成，正在检查语法...'}) + "\n\n"
                     syntax_result = script_service.check_script_syntax(script_code)

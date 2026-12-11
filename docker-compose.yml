@@ -3,9 +3,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # 基础镜像源：daocloud 挂掉时，在 .env 设 REGISTRY=docker.1ms.run 等切换
+      # 基础镜像源：默认 docker.io，配合 daemon.json 的 registry-mirrors 走加速器；
+      # 未配加速器时在 .env 设 REGISTRY=docker.1ms.run 等切换
       args:
-        REGISTRY: ${REGISTRY:-docker.m.daocloud.io}
+        REGISTRY: ${REGISTRY:-docker.io}
     container_name: mul-agent
     restart: unless-stopped
     # 端口暴露模式：容器内应用监听 0.0.0.0:8888，映射到宿主机 8888

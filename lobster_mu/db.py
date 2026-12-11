@@ -341,6 +341,9 @@ DDL = [
         arguments   TEXT NOT NULL DEFAULT '',
         content     TEXT NOT NULL DEFAULT '',
         status      TEXT NOT NULL DEFAULT 'ok',
+        reasoning   TEXT NOT NULL DEFAULT '',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        tokens      INTEGER NOT NULL DEFAULT 0,
         created_at  TEXT NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_mu_traces_user ON mu_agent_traces(user_id, created_at DESC)",
@@ -363,6 +366,15 @@ _MEMORIES_MIGRATION_COLUMNS = [
     ("created_at", "TEXT"),
     # 内容归一化哈希：精确去重的快速匹配键（P1 原子去重）
     ("content_hash", "TEXT"),
+    # 记忆来源：auto=对话/任务自动沉淀，manual=用户手动添加
+    ("source", "TEXT DEFAULT 'auto'"),
+]
+
+# 执行轨迹取证字段（P1）：推理摘要、单步耗时与 token
+_TRACE_MIGRATION_COLUMNS = [
+    ("reasoning", "TEXT NOT NULL DEFAULT ''"),
+    ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("tokens", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 # 接口日志取证字段（P1）：旧库通过 ALTER TABLE 补齐
@@ -480,6 +492,7 @@ def init_db():
                             ("mu_mcp_servers", _MCP_SERVERS_MIGRATION_COLUMNS),
                             ("mu_mcp_tools", _MCP_TOOLS_MIGRATION_COLUMNS),
                             ("mu_memories", _MEMORIES_MIGRATION_COLUMNS),
+                            ("mu_agent_traces", _TRACE_MIGRATION_COLUMNS),
                             ("mu_api_access_logs", _API_LOG_MIGRATION_COLUMNS)):
             existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for col, coldef in cols:

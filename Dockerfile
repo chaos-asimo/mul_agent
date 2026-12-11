@@ -2,10 +2,12 @@
 # Multi-Agent Document Enhancer - Dockerfile
 # 多阶段构建：Stage 1 前端，Stage 2 后端
 # ============================================================
-# 镜像源可通过构建参数 REGISTRY 覆盖（中国网络直连 Docker Hub 失败时切换国内镜像）。
-# 例如：docker compose build --build-arg REGISTRY=docker.1ms.run mul-agent
-# 可用源（2026 实测）：docker.1ms.run / docker.xuanyuan.me / docker.aityp.com / docker.m.daocloud.io
-ARG REGISTRY=docker.m.daocloud.io
+# 镜像源可通过构建参数 REGISTRY 覆盖。
+# 默认 docker.io：配合宿主机 /etc/docker/daemon.json 的 registry-mirrors（推荐），
+# 所有镜像统一走加速器，无需在此切换仓库前缀。
+# 若宿主机未配加速器，可切换国内仓库前缀（2026 实测）：
+# docker.1ms.run / docker.xuanyuan.me / docker.aityp.com / docker.m.daocloud.io
+ARG REGISTRY=docker.io
 
 # ---------- Stage 1: 前端构建 ----------
 FROM ${REGISTRY}/node:20-alpine AS frontend
@@ -15,8 +17,15 @@ WORKDIR /build
 # 先 COPY 依赖声明，利用 Docker 层缓存
 COPY package.json ./
 
-# 安装依赖并构建
-RUN npm install --no-package-lock --legacy-peer-deps
+# npm 统一走国内镜像：默认 registry.npmjs.org 在境内极慢，常表现为 npm install 长时间无输出
+ENV NPM_CONFIG_REGISTRY=https://registry.npmmirror.com \
+    NPM_CONFIG_FUND=false \
+    NPM_CONFIG_AUDIT=false
+
+# /root/.npm 用 BuildKit 缓存挂载：重复构建不再重新下载依赖包
+RUN --mount=type=cache,target=/root/.npm \
+    npm install --no-package-lock --legacy-peer-deps --prefer-offline \
+        --fetch-retries=5 --fetch-retry-maxtimeout=120000
 
 # COPY 前端源码与构建配置
 COPY v3/ ./v3/

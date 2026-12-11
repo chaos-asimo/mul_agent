@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """多用户龙虾Claw子项目 - 脚本服务层（脚本 CRUD / LLM 生成 / 依赖安装 / 脚本执行，全部按 user_id 隔离）"""
+import json
 import os
 import re
 import sys
 import threading
+import time
 import subprocess
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -351,8 +353,96 @@ def _extract_python_from_text(content: str) -> Optional[str]:
         return None
 
 
-def generate_script_code(requirements: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """根据用户需求调用LLM生成Python脚本代码，返回(脚本代码, 英文名称, 中文描述)"""
+def _is_meta_chunk(chunk: str) -> bool:
+    """过滤适配器流式输出里的元数据 chunk（__stats__ / __think__），避免混进脚本内容。"""
+    s = chunk.lstrip()
+    if not s.startswith("{"):
+        return False
+    try:
+        obj = json.loads(s)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(obj, dict) and ("__stats__" in obj or "__think__" in obj)
+
+
+def _chat_stream_with_progress(
+    adapter,
+    messages: List[Dict[str, str]],
+    progress_cb=None,
+    stage: str = "generating",
+    label: str = "正在编写脚本",
+) -> str:
+    """流式调用 LLM 并边生成边上报进度，返回完整文本。
+
+    progress_cb 为空时保持原有整段调用；流式失败或无输出时自动回退非流式。
+    进度事件包含已输出字符数与最新片段（draft），让前端能看到实际编写进展；
+    另起心跳线程每 3 秒上报已等待时长，模型不支持流式时也不会长时间静止。
+    """
+    if progress_cb is None:
+        response = adapter.chat(messages)
+        return response.content if hasattr(response, "content") else str(response)
+
+    state = {"draft": "", "total": 0}
+    started = time.time()
+    stop_beat = threading.Event()
+
+    def _beat():
+        while not stop_beat.wait(3.0):
+            try:
+                waited = int(time.time() - started)
+                if state["total"]:
+                    text = f"{label}…已输出 {state['total']} 字符（{waited}s）"
+                else:
+                    text = f"{label}…已等待 {waited}s"
+                progress_cb({"stage": stage, "text": text, "draft": state["draft"]})
+            except Exception:
+                pass
+
+    threading.Thread(target=_beat, daemon=True).start()
+    try:
+        parts: List[str] = []
+        total = 0
+        last_emit_len = 0
+        last_emit_ts = time.time()
+        try:
+            for chunk in adapter.chat_stream(messages):
+                if not chunk or not isinstance(chunk, str):
+                    continue
+                if _is_meta_chunk(chunk):
+                    continue
+                parts.append(chunk)
+                total += len(chunk)
+                now = time.time()
+                # 每 300 字符或 1.5 秒上报一次，前端据此持续刷新状态与代码片段
+                if total - last_emit_len >= 300 or now - last_emit_ts >= 1.5:
+                    last_emit_len = total
+                    last_emit_ts = now
+                    state["total"] = total
+                    state["draft"] = "".join(parts)[-400:]
+                    progress_cb({
+                        "stage": stage,
+                        "text": f"{label}…已输出 {total} 字符",
+                        "draft": state["draft"],
+                    })
+        except Exception as e:
+            print(f"流式生成失败，回退非流式: {e}")
+        content = "".join(parts)
+        # 适配器流式内部吞掉异常时会产出 "Error: ..." 文本，按失败处理并回退整段调用
+        if not content.strip() or content.lstrip().startswith("Error:"):
+            if content.strip():
+                print(f"流式返回错误内容，回退非流式: {content[:200]}")
+            response = adapter.chat(messages)
+            content = response.content if hasattr(response, "content") else str(response)
+        return content
+    finally:
+        stop_beat.set()
+
+
+def generate_script_code(requirements: str, progress_cb=None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """根据用户需求调用LLM生成Python脚本代码，返回(脚本代码, 英文名称, 中文描述)
+
+    progress_cb: 可选进度回调，生成过程中上报已输出字符数与最新代码片段。
+    """
     try:
         adapter = _get_default_llm_adapter("shineyue")
         if not adapter:
@@ -365,10 +455,10 @@ def generate_script_code(requirements: str) -> Tuple[Optional[str], Optional[str
             {"role": "user", "content": f"用户需求: {requirements}"}
         ]
 
-        response = adapter.chat(messages)
-
-        # 提取代码
-        content = response.content if hasattr(response, 'content') else str(response)
+        content = _chat_stream_with_progress(
+            adapter, messages,
+            progress_cb=progress_cb, stage="generating", label="正在编写脚本",
+        )
 
         # 从markdown中提取代码
         code = None
@@ -400,6 +490,8 @@ def generate_script_code(requirements: str) -> Tuple[Optional[str], Optional[str
         code = _sanitize_pdf_code(code)
 
         # 调用LLM生成英文脚本名称和中文描述
+        if progress_cb:
+            progress_cb({"stage": "generating", "text": "脚本已生成，正在命名并整理说明…"})
         name_prompt = build_script_name_prompt(requirements, code)
 
         name_messages = [
@@ -510,7 +602,7 @@ def _sanitize_pdf_code(code: str) -> str:
     return _sanitize_pdf_layout(_sanitize_pdf_font_styles(code))
 
 
-def fix_script_code(code: str, error: str, requirements: str) -> Optional[str]:
+def fix_script_code(code: str, error: str, requirements: str, progress_cb=None) -> Optional[str]:
     """执行报错后，把错误回喂模型修复脚本，返回修复后的完整代码（失败返回 None）。"""
     try:
         adapter = _get_default_llm_adapter("shineyue")
@@ -524,8 +616,10 @@ def fix_script_code(code: str, error: str, requirements: str) -> Optional[str]:
             {"role": "user", "content": prompt},
         ]
 
-        response = adapter.chat(messages)
-        content = response.content if hasattr(response, 'content') else str(response)
+        content = _chat_stream_with_progress(
+            adapter, messages,
+            progress_cb=progress_cb, stage="fixing", label="正在修复脚本",
+        )
         fixed = _extract_code_from_llm(content)
         if fixed:
             fixed = _sanitize_pdf_code(fixed)

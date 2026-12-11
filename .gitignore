@@ -43,6 +43,7 @@ models.json
 agents.json
 skills.json
 search_engines.json
+model_default_manual.json
 
 # Temporary files
 *.tmp

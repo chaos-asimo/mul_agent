@@ -144,6 +144,14 @@ function ActivityBlock({ thinking, events, streaming, elapsed, liveStatus, userQ
     : `思考与执行过程${stepCount > 0 ? ` · ${stepCount} 步` : ''}`
   const expandable = hasThinking || stepCount > 0
 
+  // 编写脚本时把模型正在输出的代码尾部提示到前台（单行摘要，无需展开面板）
+  const draftTail = (() => {
+    const d = running?.draft
+    if (!d) return ''
+    const lines = d.split('\n').map((s) => s.trim()).filter(Boolean)
+    return lines.length ? lines[lines.length - 1].slice(-80) : ''
+  })()
+
   return (
     <div className="mb-2 max-w-[92%]">
       <button
@@ -158,6 +166,11 @@ function ActivityBlock({ thinking, events, streaming, elapsed, liveStatus, userQ
         <span className="truncate">{header}</span>
         {expandable && (open ? <ChevronUp className="w-3 h-3 shrink-0" /> : <ChevronDown className="w-3 h-3 shrink-0" />)}
       </button>
+      {streaming && running?.stage === 'generating' && draftTail && (
+        <div className="mt-1 ml-3 text-[10px] font-mono t-text-fainter truncate max-w-full" title={draftTail}>
+          {draftTail}
+        </div>
+      )}
       {open && (
         <div className="mt-1.5 px-3 py-2.5 rounded-lg t-bg-bubble border t-border text-xs space-y-2 max-h-96 overflow-y-auto">
           {hasThinking && (
@@ -169,9 +182,17 @@ function ActivityBlock({ thinking, events, streaming, elapsed, liveStatus, userQ
           {evs.map((ev, i) => {
             if (ev.stage === 'generating') {
               return (
-                <div key={i} className="flex items-center gap-1.5 t-text-muted">
-                  <Loader2 className="w-3 h-3 animate-spin t-text-accent shrink-0" />
-                  <span>{ev.text || '正在让模型编写脚本…'}</span>
+                <div key={i}>
+                  <div className="flex items-center gap-1.5 t-text-muted">
+                    <Loader2 className="w-3 h-3 animate-spin t-text-accent shrink-0" />
+                    <span>{ev.text || '正在让模型编写脚本…'}</span>
+                  </div>
+                  {ev.draft && (
+                    <pre className="mt-1 p-2 rounded-md t-bg-panel border t-border t-text-faint text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                      {ev.draft}
+                      <span className="inline-block w-1.5 h-3 bg-current animate-pulse ml-0.5 align-middle" />
+                    </pre>
+                  )}
                 </div>
               )
             }
@@ -1231,21 +1252,26 @@ function ChatPane({
             }
             if (data.type === 'tool_progress') {
               // 执行过程事件（脚本编写/沙箱执行/输出），实时上屏
-              entry.procEvents = [
-                ...entry.procEvents,
-                {
-                  stage: data.stage || '',
-                  text: data.text || '',
-                  name: data.name || '',
-                  desc: data.desc || '',
-                  code: data.code || '',
-                  truncated: !!data.truncated,
-                  output: data.output || '',
-                  error: data.error || '',
-                  files: Array.isArray(data.files) ? data.files : [],
-                  stage_success: data.stage_success,
-                },
-              ]
+              const ev = {
+                stage: data.stage || '',
+                text: data.text || '',
+                name: data.name || '',
+                desc: data.desc || '',
+                code: data.code || '',
+                truncated: !!data.truncated,
+                output: data.output || '',
+                error: data.error || '',
+                files: Array.isArray(data.files) ? data.files : [],
+                draft: data.draft || '',
+                stage_success: data.stage_success,
+              }
+              const prev = entry.procEvents[entry.procEvents.length - 1]
+              // 同一阶段的连续进度（编写/修复脚本）原地覆盖，避免每 300 字符堆一条记录
+              const mergeable = prev && prev.stage === ev.stage
+                && (ev.stage === 'generating' || ev.stage === 'fixing')
+              entry.procEvents = mergeable
+                ? [...entry.procEvents.slice(0, -1), { ...prev, ...ev }]
+                : [...entry.procEvents, ev]
               applyToEntry(entry, entry.content, false, {
                 thinking: entry.thinking,
                 procEvents: entry.procEvents,

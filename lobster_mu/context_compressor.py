@@ -29,6 +29,17 @@ _SUMMARY_LIMIT = 800
 _COMPRESS_SYSTEM = COMPRESS_SYSTEM_PROMPT
 
 
+def _cfg_int(key: str, default: int, lo: int, hi: int) -> int:
+    """读取可配置阈值（mu_config），非法值回退默认并钳制到合理区间。"""
+    try:
+        from lobster_mu.db import get_config
+        raw = get_config(key, None)
+        val = int(str(raw).strip()) if raw is not None else default
+    except Exception:
+        val = default
+    return max(lo, min(hi, val))
+
+
 def _now() -> str:
     return datetime.now().isoformat(sep=" ", timespec="seconds")
 
@@ -121,11 +132,17 @@ def build_context(user_id: int, session_id: str, adapter) -> Tuple[List[Dict[str
     summary_text = ""
     context: List[Dict[str, Any]] = []
     try:
+        # 阈值可配置（默认沿用 WINDOW/COMPRESS_THRESHOLD）；压缩阈值不能超过
+        # "窗口外可压缩条数"，否则压缩永远触发不了，摘要一直是空的。
+        window = _cfg_int("ctx_recent_window", WINDOW, 4, 40)
+        threshold = _cfg_int("ctx_compress_threshold", COMPRESS_THRESHOLD, 5, 200)
+        threshold = min(threshold, max(4, MAX_LOOKBACK - window))
+
         msgs = _load_messages(user_id, session_id)
         if not msgs:
             return [], ""
-        context = [{"role": m["role"], "content": m["content"]} for m in msgs[-WINDOW:]]
-        older = msgs[:-WINDOW]
+        context = [{"role": m["role"], "content": m["content"]} for m in msgs[-window:]]
+        older = msgs[:-window]
         if not older:
             return context, ""
 
@@ -138,12 +155,13 @@ def build_context(user_id: int, session_id: str, adapter) -> Tuple[List[Dict[str
             # 已有摘要且无新增待压缩消息：直接复用
             summary_text = f"\n\n📜 历史对话摘要（更早的对话已压缩）：\n{prev_summary}"
             return context, summary_text
-        if len(pending) < COMPRESS_THRESHOLD:
+        if len(pending) < threshold:
             # 未达压缩阈值：已有摘要则复用，没有则暂不注入
             if prev_summary:
                 summary_text = f"\n\n📜 历史对话摘要（更早的对话已压缩）：\n{prev_summary}"
             return context, summary_text
 
+        logger.info("上下文压缩触发：pending=%d threshold=%d window=%d", len(pending), threshold, window)
         new_summary = _compress(user_id, session_id, adapter, prev_summary, pending)
         if new_summary:
             _upsert_summary(user_id, session_id, new_summary, pending[-1]["id"])

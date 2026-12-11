@@ -3,10 +3,56 @@
 从 model_call_logger 的内存日志中，按模型聚合最近 N 次成功调用的首字耗时平均值，
 升序排序（最快在前），用于动态选择最快的默认模型。
 """
+import json
+import os
 from collections import defaultdict
 from typing import List, Dict, Optional
 
 from llm.model_call_logger import model_call_logger
+
+# 管理员手动指定的默认模型记录文件（与 models.json 同目录）。
+# 存在该文件时，每小时“自动选最快”不会覆盖手动选择。
+MANUAL_DEFAULT_FILE = "model_default_manual.json"
+
+
+def get_manual_default() -> Optional[str]:
+    """读取管理员手动指定的默认模型名；未指定或文件损坏时返回 None。"""
+    try:
+        with open(MANUAL_DEFAULT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+        return data.get("model_name") or None
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+
+
+def set_manual_default(model_name: str) -> bool:
+    """把指定文本模型设为默认：移到 models.json 列表首位，并记录手动选择。
+
+    模型不存在、非文本类型或未配置 api_key 时返回 False。
+    """
+    from models.model_manager import ModelManager
+    mm = ModelManager()
+    target = next(
+        (m for m in mm.models
+         if m.model_name == model_name and m.model_type == "text" and m.api_key),
+        None,
+    )
+    if target is None:
+        return False
+    mm.models.remove(target)
+    mm.models.insert(0, target)
+    mm.save()
+    with open(MANUAL_DEFAULT_FILE, "w", encoding="utf-8") as f:
+        json.dump({"model_name": model_name}, f, ensure_ascii=False)
+    return True
+
+
+def clear_manual_default() -> None:
+    """取消手动指定，恢复每小时自动选最快。"""
+    try:
+        os.remove(MANUAL_DEFAULT_FILE)
+    except FileNotFoundError:
+        pass
 
 
 def get_model_speed_ranking(recent_n: int = 20) -> List[Dict]:
@@ -74,6 +120,12 @@ def apply_fastest_default() -> Optional[str]:
         text_models = [m for m in models if m.api_key and m.model_type == "text"]
         if not text_models:
             return None
+        # 管理员手动指定了默认模型时不自动切换；若指定的模型已失效（删除/停用），回退自动
+        manual = get_manual_default()
+        if manual:
+            if any(m.model_name == manual for m in text_models):
+                return None
+            clear_manual_default()
         fastest = get_fastest_model_id([m.model_name for m in text_models])
         if not fastest:
             return None  # 无统计数据，保持原状
