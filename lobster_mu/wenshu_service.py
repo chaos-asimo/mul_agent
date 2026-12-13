@@ -35,7 +35,7 @@ LOG_PREFIX = "[WENSHU]"
 DENY_OTHERS = "不允许查询他人信息"
 NO_IDENTITY = "未获取到您的登录信息，请联系技术支持"
 NO_CONFIG = "问数工具未配置 text2sql 服务地址，请联系管理员"
-SAME_NAME_NO_EMPNO = "检测到与您同名的员工账号，为避免串查他人数据，请联系管理员为您的账号配置工号后再查询"
+SAME_NAME_NO_EMPNO = "检测到与您同名的员工账号，但未获取到您的员工唯一ID，为避免串查他人数据，请重新登录后再查询或联系管理员"
 
 # 问数技能行为契约（SKILL.md 移植版，MCP 工具描述与 ReAct 工具共用）。
 # 已去掉 octop 专有内容（网关身份提示、_from_user_name 参数、$OCTOP_HOME 日志路径）。
@@ -183,11 +183,11 @@ def _cfg(key: str, default: str = "") -> str:
 
 
 def _real_identity(user_id: int) -> tuple[str, str, int]:
-    """服务端身份解析：返回 (真实姓名, 工号, 同名账号数)。
+    """服务端身份解析：返回 (真实姓名, 平台员工 userid, 同名账号数)。
 
-    工号来源：users.employee_no（管理员配置，可覆盖）→ users.username（本平台 username
-    即 HR 工号，天然唯一，含字母的工号同样有效）。
-    同名账号数 >1 且拿不到工号时，调用方必须 fail-closed，避免同名合并串数据。
+    员工唯一标识取 users.platform_userid —— 登录时由 getUserInfoViaToken 返回的
+    userid 同步写入，对应下游员工表唯一键（dx_03_id），不是 username/工号列。
+    同名账号数 >1 且拿不到 userid 时，调用方必须 fail-closed，避免同名合并串数据。
     """
     try:
         from lobster_mu import user_store
@@ -195,11 +195,9 @@ def _real_identity(user_id: int) -> tuple[str, str, int]:
         if not row:
             return "", "", 0
         name = str(row["display_name"] or row["username"] or "").strip()
-        emp_no = str(row["employee_no"] or "").strip()
-        if not emp_no:
-            emp_no = str(row["username"] or "").strip()
+        hr_userid = str(row["platform_userid"] or "").strip()
         same_name = user_store.count_display_name(name) if name else 0
-        return name, emp_no, same_name
+        return name, hr_userid, same_name
     except Exception as exc:  # noqa: BLE001
         _log("tool", "identity_source", "-", source="user_store_error", reason=type(exc).__name__)
         return "", "", 0
@@ -222,8 +220,11 @@ def _detect_group_query(query: str) -> str:
 
     「员工信息」是本人档案字段（工具明确支持查询），先把该整体词挖掉，
     避免其中的「员工」二字触发群体误判；「全体员工信息」仍会命中「全体」。
+    同名消歧主体「员工ID为xxx的姓名」在只留汉字后变成「员工为」，同样先挖掉，
+    否则会被「员工」群体词误拒；「所有员工/全体员工」等仍正常拦截。
     """
-    norm = re.sub(r"[^\u4e00-\u9fa5]", "", str(query or "")).replace("员工信息", "")
+    norm = (re.sub(r"[^\u4e00-\u9fa5]", "", str(query or ""))
+            .replace("员工信息", "").replace("员工为", ""))
     for word in _GROUP_QUERY_WORDS:
         if word in norm:
             return word
@@ -352,16 +353,16 @@ def _strip_self_pronoun(query: str) -> str:
     return re.sub(r"(?<!帮)(?<!咱)(?<!我)我(?!们)", "", text)
 
 
-def _insert_name(query: str, name: str, emp_no: str = "") -> str:
+def _insert_name(query: str, name: str, hr_userid: str = "") -> str:
     """确保最终问题里带真实姓名；自指词一律清理，避免「姓名+我」导致下游误判。
 
-    同名同姓冲突时传 emp_no，主体改写为「工号为xxx的姓名」，让下游按工号精确过滤，
-    避免同名两人数据合并返回。
+    同名同姓冲突时传 hr_userid，主体改写为「员工ID为xxx的姓名」，让下游按员工
+    唯一键（dx_03_id）精确过滤，避免同名两人数据合并返回。
     """
     cleaned = _strip_self_pronoun(query)
-    subject = f"工号为{emp_no}的{name}" if emp_no else name
+    subject = f"员工ID为{hr_userid}的{name}" if hr_userid else name
     if name in cleaned:
-        return cleaned.replace(name, subject, 1) if emp_no else cleaned
+        return cleaned.replace(name, subject, 1) if hr_userid else cleaned
     m = re.match(r"^\s*(帮我查一下|帮我查询一下|查询一下|查一下|查询下|查下|帮我查|帮我查询|查询|查查|查|看)", cleaned)
     if m:
         return f"{m.group(1)}{subject}{cleaned[m.end():]}".strip()
@@ -426,19 +427,20 @@ def wenshu_query(user_id: int, args: dict) -> dict:
     args = args or {}
     query = str(args.get("query") or "").strip()
     trace = str(args.get("trace_id") or "").strip() or uuid4().hex[:8]
-    from_user_name, emp_no, same_name_count = _real_identity(user_id)
+    from_user_name, hr_userid, same_name_count = _real_identity(user_id)
     _log("tool", "call", trace, query=query, from_user_name=from_user_name or "(empty)",
          same_name=same_name_count)
     _trace_exec(user_id, args, "identity", trace,
                 f"user_id={user_id} from_user_name={from_user_name or '(empty)'}"
-                f" employee_no={emp_no or '-'} same_name={same_name_count}",
+                f" platform_userid={hr_userid or '-'} same_name={same_name_count}",
                 status="ok" if from_user_name else "fail")
     if not from_user_name:
         _log("tool", "deny", trace, reason="no_identity")
         return {"ok": False, "error": NO_IDENTITY, "trace_id": trace}
-    # 同名同姓冲突：有工号则按工号消歧，拿不到工号 fail-closed，绝不合并返回两人数据
-    if same_name_count > 1 and not emp_no:
-        _log("tool", "deny", trace, reason="same_name_no_empno", same_name=same_name_count)
+    # 同名同姓冲突：有平台 userid 则按员工唯一ID消歧，拿不到则 fail-closed，
+    # 绝不合并返回两人数据。
+    if same_name_count > 1 and not hr_userid:
+        _log("tool", "deny", trace, reason="same_name_no_userid", same_name=same_name_count)
         return {"ok": False, "error": SAME_NAME_NO_EMPNO, "trace_id": trace}
     if not query:
         return {"ok": False, "error": "缺少 query 参数", "trace_id": trace}
@@ -475,8 +477,8 @@ def wenshu_query(user_id: int, args: dict) -> dict:
     # ---- 时间规范化（LLM 仅用于此；失败不影响安全）----------------------
     now_dt = datetime.now(timezone(timedelta(hours=8)))
     normalized = _normalize_time(query, now_dt, model_spec, trace)
-    disambiguate = same_name_count > 1 and bool(emp_no)
-    final_query = _insert_name(normalized, from_user_name, emp_no if disambiguate else "")
+    disambiguate = same_name_count > 1 and bool(hr_userid)
+    final_query = _insert_name(normalized, from_user_name, hr_userid if disambiguate else "")
 
     # 终检：无条件对最终问题重跑全部确定性检查，堵规范化输出被改写的二阶注入
     post_group = _detect_group_query(final_query)

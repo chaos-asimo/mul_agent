@@ -439,9 +439,10 @@ def _origin_allowed(origin: str, allowed: List[str]) -> bool:
     return False
 
 
-def _verify_platform_token(token: str, username: str) -> "tuple[bool, str]":
+def _verify_platform_token(token: str, username: str) -> "tuple[bool, str, str]":
     """调用平台 token 校验接口，确认 token 对应用户(grbh)与登录 username 一致（本人操作）。
-    返回 (ok, 失败原因)。同步阻塞，调用方须用 asyncio.to_thread 包装。"""
+    返回 (ok, 失败原因, 平台员工唯一 userid)。userid 供问数同名消歧使用。
+    同步阻塞，调用方须用 asyncio.to_thread 包装。"""
     import requests as _requests
     try:
         if PLATFORM_TOKEN_VERIFY_METHOD == "POST":
@@ -449,21 +450,21 @@ def _verify_platform_token(token: str, username: str) -> "tuple[bool, str]":
         else:
             resp = _requests.get(PLATFORM_TOKEN_VERIFY_URL, params={"token": token}, timeout=8)
     except Exception as e:
-        return False, f"平台校验服务不可达: {e}"
+        return False, f"平台校验服务不可达: {e}", ""
     if resp.status_code != 200:
-        return False, f"平台校验服务返回 HTTP {resp.status_code}"
+        return False, f"平台校验服务返回 HTTP {resp.status_code}", ""
     try:
         data = resp.json()
     except Exception:
-        return False, "平台校验服务返回非 JSON"
+        return False, "平台校验服务返回非 JSON", ""
     if data.get("valid") is not True or data.get("tokenState") != 0:
-        return False, "平台 token 无效或已过期"
+        return False, "平台 token 无效或已过期", ""
     grbh = str(data.get("grbh") or "").strip()
     if not grbh:
-        return False, "平台返回缺少 grbh 字段"
+        return False, "平台返回缺少 grbh 字段", ""
     if grbh != str(username).strip():
-        return False, "token 对应用户与登录用户名不一致"
-    return True, ""
+        return False, "token 对应用户与登录用户名不一致", ""
+    return True, "", str(data.get("userid") or "").strip()
 
 
 class MuDirectLoginRequest(BaseModel):
@@ -528,7 +529,7 @@ async def mu_login_direct(request: Request, body: MuDirectLoginRequest):
         tools.log_operation(0, "login_direct_no_token",
                             f"{username} 直登缺少平台登录凭证", success=False, ip=ip)
         raise HTTPException(status_code=403, detail="缺少平台登录凭证 login_token")
-    ok, why = await asyncio.to_thread(_verify_platform_token, token, username)
+    ok, why, platform_userid = await asyncio.to_thread(_verify_platform_token, token, username)
     if not ok:
         login_limiter.record_failure(ip, username)
         # 校验失败时清理该账户此前持久化的失效凭证，避免 MCP 继续使用旧 token
@@ -555,6 +556,10 @@ async def mu_login_direct(request: Request, body: MuDirectLoginRequest):
         # 已存在用户：不覆盖显示名，避免他人直登时篡改；仅在该字段为空时补全
         if not (row["display_name"] or "").strip():
             user_store.update_user(row["id"], display_name=display_name)
+
+    # 同步平台员工唯一 userid（来自 getUserInfoViaToken），供问数同名消歧
+    if platform_userid:
+        user_store.set_platform_userid(row["id"], platform_userid)
 
     if row["disabled"]:
         tools.log_operation(0, "login_failed", f"已禁用用户 {username} 尝试登录", success=False,
@@ -624,7 +629,6 @@ class AdminUserCreate(BaseModel):
     password: str
     role: str = "user"
     display_name: str = ""
-    employee_no: str = ""
 
 
 class AdminUserUpdate(BaseModel):
@@ -632,7 +636,6 @@ class AdminUserUpdate(BaseModel):
     display_name: Optional[str] = None
     disabled: Optional[bool] = None
     new_password: Optional[str] = None
-    employee_no: Optional[str] = None
 
 
 class SuggestionCreate(BaseModel):
@@ -667,7 +670,7 @@ async def admin_create_user(body: AdminUserCreate, admin: dict = Depends(require
     if not body.username or not body.password:
         raise HTTPException(status_code=400, detail="用户名和密码不能为空")
     try:
-        uid = user_store.create_user(body.username, body.password, body.role, body.display_name, body.employee_no)
+        uid = user_store.create_user(body.username, body.password, body.role, body.display_name)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"status": "success", "id": uid}
@@ -683,8 +686,7 @@ async def admin_update_user(user_id: int, body: AdminUserUpdate, admin: dict = D
         row = user_store.get_by_id(user_id)
         if row and row["role"] == "admin" and not row["disabled"]:
             raise HTTPException(status_code=400, detail="不能禁用或降级最后一个可用管理员")
-    ok = user_store.update_user(user_id, body.role, body.display_name, body.disabled, body.new_password,
-                                employee_no=body.employee_no)
+    ok = user_store.update_user(user_id, body.role, body.display_name, body.disabled, body.new_password)
     if not ok:
         raise HTTPException(status_code=404, detail="用户不存在")
     # 禁用即踢会话：下次请求 get_mu_user 会因 is_disabled 拒绝
