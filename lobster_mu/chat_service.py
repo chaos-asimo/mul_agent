@@ -1409,9 +1409,109 @@ def _persist_user_attachments(user_id: int, files: Optional[List[Dict[str, Any]]
         saved.append({
             "name": name,
             "size": size,
+            "stored_name": stored,
             "download_url": f"{_ATTACHMENT_URL}{quote(stored)}?filename={quote(name)}",
         })
     return saved
+
+
+_ATTACH_TEXT_PER_FILE = 20000   # 单个附件回放正文上限（字符）
+_ATTACH_TEXT_TOTAL = 40000      # 单次请求附件回放正文总预算（字符）
+_ATTACH_RECENT_MESSAGES = 2     # 同会话历史中最多回放最近几条带附件的用户消息
+
+# 跨会话引用附件的关键词：用户提到这些才去回放上一个会话的附件，避免污染普通对话
+_PREV_ATTACH_HINTS = ("附件", "文件", "文档", "上传", "上个会话", "上一次", "之前的", "刚才的", "刚才那")
+
+
+def _attachment_stored_name(item: Dict[str, Any]) -> str:
+    """取附件落盘文件名：优先元数据字段，历史数据从下载链接解析兜底。"""
+    stored = str(item.get("stored_name") or "").strip()
+    if stored:
+        return os.path.basename(stored)
+    url = str(item.get("download_url") or "")
+    if _ATTACHMENT_URL in url:
+        from urllib.parse import unquote
+        tail = url.split(_ATTACHMENT_URL, 1)[1].split("?", 1)[0]
+        return os.path.basename(unquote(tail))
+    return ""
+
+
+def _attachment_text_block(user_id: int, attachments: List[Dict[str, Any]], budget: int) -> str:
+    """从磁盘读回附件并重新提取文本，供历史回放注入模型上下文。"""
+    if not attachments or budget <= 0:
+        return ""
+    from lobster_mu.paths import uploads_dir
+    from lobster_mu.upload_service import extract_text
+    root = os.path.abspath(uploads_dir(user_id))
+    chunks = []
+    for item in attachments:
+        if not isinstance(item, dict):
+            continue
+        stored = _attachment_stored_name(item)
+        if not stored:
+            continue
+        path = os.path.abspath(os.path.join(root, stored))
+        if not path.startswith(root + os.sep) or not os.path.isfile(path):
+            continue
+        try:
+            text = (extract_text(path, os.path.splitext(stored)[1].lower()) or "").strip()
+        except Exception:  # noqa: BLE001
+            continue
+        if not text:
+            continue
+        limit = min(_ATTACH_TEXT_PER_FILE, budget)
+        text = text[:limit]
+        budget -= len(text)
+        name = str(item.get("name") or stored)
+        chunks.append(f"\n📄 文件: {name}\n```\n{text}\n```")
+        if budget <= 0:
+            break
+    return "".join(chunks)
+
+
+def _inject_attachment_text(user_id: int, context: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """历史回放：把最近几条用户消息中的附件正文重新注入模型上下文。
+
+    修复：上传附件的那一轮之后，历史里只剩「📎 已上传文件: xxx」，
+    模型看不到正文，导致下一轮追问「按附件里…」时无法继续工作。
+    """
+    budget = _ATTACH_TEXT_TOTAL
+    hit = 0
+    for msg in reversed(context or []):
+        attachments = msg.get("attachments") or []
+        # 这些字段仅供本地展示，不能透传给上游模型
+        msg.pop("attachments", None)
+        msg.pop("files", None)
+        msg.pop("images", None)
+        if hit >= _ATTACH_RECENT_MESSAGES or budget <= 0:
+            continue
+        if msg.get("role") != "user" or not attachments:
+            continue
+        block = _attachment_text_block(user_id, attachments, budget)
+        if block:
+            msg["content"] = (msg.get("content") or "") + block
+            budget -= len(block)
+        hit += 1
+    return context
+
+
+def _previous_session_attachments(user_id: int, session_id: str, limit_sessions: int = 5) -> str:
+    """跨会话引用：回放最近若干会话中最近一条带附件消息的正文。"""
+    try:
+        for session in session_store.list_sessions(user_id)[:limit_sessions]:
+            sid = session.get("id")
+            if not sid or sid == session_id:
+                continue
+            for msg in reversed(session_store.get_messages(user_id, sid) or []):
+                if msg.get("role") != "user" or not msg.get("attachments"):
+                    continue
+                block = _attachment_text_block(user_id, msg["attachments"], _ATTACH_TEXT_TOTAL)
+                if block:
+                    return ("\n\n📎 以下是用户在此前会话中上传的附件内容，可直接引用：\n" + block)
+                break
+        return ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def chat_stream_response(user_id: int, request: ChatStreamRequest,
@@ -1855,6 +1955,15 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                 print(f"[DEBUG] 上下文压缩构建失败，降级为截断窗口: {_e}")
                 context = session_store.get_messages(user_id, session_id)[-10:] or []
                 summary_context = ""
+
+            # 历史附件回放：把前几轮上传的附件正文重新注入上下文，保证多轮追问可用
+            context = _inject_attachment_text(user_id, context)
+            # 跨会话引用：用户提到附件/之前的文件时，回放上一会话的附件内容
+            if not request.files and not has_images and any(
+                    h in (request.message or "") for h in _PREV_ATTACH_HINTS):
+                _prev_attach = _previous_session_attachments(user_id, session_id)
+                if _prev_attach:
+                    summary_context = _prev_attach + (summary_context or "")
 
             # 记忆检索（user_id 隔离）
             memory_context = ""
@@ -2915,6 +3024,7 @@ def chat_message_once(user_id: int, request: ChatMessageRequest) -> dict:
         env_block = get_environment_block(user_id)
         system_prompt = CHAT_SYSTEM_ONCE + env_block
         context = session_store.get_messages(user_id, session_id)[-10:] or []
+        context = _inject_attachment_text(user_id, context)
         messages = adapter.create_prompt(system_prompt, request.message, context)
         response = adapter.chat(messages)
         content = response.content

@@ -6,6 +6,7 @@ COMPRESS_THRESHOLD 条时，用 LLM 增量压缩为摘要（连同上次摘要�
 mu_session_summaries，之后每轮作为"历史对话摘要"注入，从而在有限上下文里保留
 更多有效信息。任何失败静默降级为不注入摘要，不阻断聊天流。
 """
+import json
 import logging
 from datetime import datetime
 from typing import List, Dict, Any, Tuple
@@ -87,18 +88,25 @@ def delete_summary(user_id: int, session_id: str):
 
 
 def _load_messages(user_id: int, session_id: str) -> List[Dict[str, Any]]:
-    """取库内最近 MAX_LOOKBACK 条消息（升序，含 id）"""
+    """取库内最近 MAX_LOOKBACK 条消息（升序，含 id 与附件元数据）"""
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT id, role, content FROM mu_chat_messages"
+            "SELECT id, role, content, attachments_json FROM mu_chat_messages"
             " WHERE session_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?",
             (session_id, user_id, MAX_LOOKBACK),
         ).fetchall()
     finally:
         conn.close()
-    return [{"id": r["id"], "role": r["role"], "content": r["content"] or ""}
-            for r in reversed(rows)]
+    result = []
+    for r in reversed(rows):
+        try:
+            attachments = json.loads(r["attachments_json"]) if r["attachments_json"] else []
+        except (ValueError, TypeError):
+            attachments = []
+        result.append({"id": r["id"], "role": r["role"], "content": r["content"] or "",
+                       "attachments": attachments if isinstance(attachments, list) else []})
+    return result
 
 
 def _compress(user_id: int, session_id: str, adapter, prev_summary: str,
@@ -141,7 +149,9 @@ def build_context(user_id: int, session_id: str, adapter) -> Tuple[List[Dict[str
         msgs = _load_messages(user_id, session_id)
         if not msgs:
             return [], ""
-        context = [{"role": m["role"], "content": m["content"]} for m in msgs[-window:]]
+        # 保留 attachments 元数据，供历史回放时重新注入附件正文（发送前会被清理）
+        context = [{"role": m["role"], "content": m["content"],
+                    "attachments": m.get("attachments") or []} for m in msgs[-window:]]
         older = msgs[:-window]
         if not older:
             return context, ""
