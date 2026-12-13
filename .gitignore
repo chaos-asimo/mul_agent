@@ -57,6 +57,8 @@ code_stats_*.txt
 # Deploy artifacts / temp commit message
 mul_agent-linux-deploy.tar.gz
 _commit_msg.txt
+# 打包临时 staging 目录（package-deploy.py 生成，勿入库）
+/mul_agent/
 
 # OS
 .DS_Store

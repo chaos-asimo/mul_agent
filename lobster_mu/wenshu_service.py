@@ -1,0 +1,565 @@
+# -*- coding: utf-8 -*-
+"""问数工具（wenshu-toolkit 的 mul_agent 移植版），以 MCP 原生工具形式暴露。
+
+与 octop 版的依赖替换：
+  * 身份：MCP 请求 Bearer token → user_id → users.display_name/username（服务端解析，
+    不经过模型、不接受模型传入的姓名字段）；解析不到真实姓名时 fail-closed。
+  * 配置：mu_config 的 wenshu_text2sql_base_url / wenshu_vanna_session_id /
+    wenshu_timeout / wenshu_model_spec（Dashboard 配置项，不再硬编码会话 cookie）。
+  * 时间规范化 LLM：复用 chat_service.get_default_llm_adapter；失败保留原问题。
+
+安全模型（在 octop v0.1.11 基础上加固，fail-closed）：
+  * 本地确定性人名候选**始终计算**，模型拆解(parsed)的人名线索只能**追加**候选，
+    不能替代本地校验——模型漏报人名不会导致放行。
+  * 时间规范化后，对最终问题**无条件重跑**群体词/拼音/本地人名检查，堵住
+    「LLM 规范化输出被改写引入他人姓名」的二阶注入。
+  * 群体词、拼音/英文等确定性高危信号始终独立拦截，不依赖模型。
+  * 授权仍依赖下游 text2sql 按问题中的姓名过滤；建议服务端再配合行级权限。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from uuid import uuid4
+
+logger = logging.getLogger("wenshu.tool")
+LOG_PREFIX = "[WENSHU]"
+
+DENY_OTHERS = "不允许查询他人信息"
+NO_IDENTITY = "未获取到您的登录信息，请联系技术支持"
+NO_CONFIG = "问数工具未配置 text2sql 服务地址，请联系管理员"
+SAME_NAME_NO_EMPNO = "检测到与您同名的员工账号，为避免串查他人数据，请联系管理员为您的账号配置工号后再查询"
+
+# 问数技能行为契约（SKILL.md 移植版，MCP 工具描述与 ReAct 工具共用）。
+# 已去掉 octop 专有内容（网关身份提示、_from_user_name 参数、$OCTOP_HOME 日志路径）。
+WENSHU_TOOL_GUIDE = (
+    "问数（个人信息查询）：查询当前登录用户本人的职级、员工信息、剩余/过期年假、调休、"
+    "出勤工时、打卡记录、考勤、餐费余额/充值/消费、工作日志、缺卡/补卡次数等个人数据。\n"
+    "使用规则：\n"
+    "1) 问题属于上述范围时必须调用本工具，禁止自己编造查询结果；也不要自行拒答——"
+    "是否允许由工具裁决。工具返回「不允许查询他人信息」「未获取到您的登录信息，请联系技术支持」"
+    "或同名员工消歧提示时，只原样转述该句，禁止追加分析、原因推测或再次调用。\n"
+    "2) query 原样传入用户问题，不得改写；只调用一次。\n"
+    "3) parsed（可选）传语义拆解 JSON 字符串：{\"raw_query\": 原话, "
+    "\"mentioned_people\": [问题原文中明确出现的具体人名，没有则 []], "
+    "\"time_expr\": 相对时间原词, \"metric\": 查询指标, "
+    "\"group_hint\": 是否群体/他人范围查询, \"self_reference\": 是否我/本人/自己自指}。"
+    "业务词与时间词（发放/金额/总和/余额/时长/至今/月份等）不是人名，不要填入；"
+    "不要填推断出来的人名；严禁输出 has_permission/is_self/allowed 等权限字段。"
+    "parsed 仅用于补充拦截线索，工具始终独立做本地安全校验。\n"
+    "4) 身份由服务端按登录用户裁决，不要也不能传入姓名参数。\n"
+    "5) 成功返回 JSON（含 query/from_user_name/data）：把 data 完整渲染为 Markdown 表格，"
+    "一条都不能遗漏；时间戳字段转可读日期；结合原问题做简要分析；数据为空如实说明，不要发挥。"
+    "trace_id 仅用于日志排查，不展示给用户。"
+)
+
+# ---------------------------------------------------------------------------
+# 本地确定性人名识别：挖掉已知非人名片段，残留连续汉字即人名候选（fail-closed）
+# ---------------------------------------------------------------------------
+_KNOWN_NON_NAME_TERMS = [
+    # 查询动词 / 请求话术
+    "帮我查询一下", "帮我查一下", "请帮我查询", "请帮我查", "我想查询", "我想查一下",
+    "请帮我查询一下", "帮忙查一下", "我要查一下", "我要查询",
+    "查询一下", "查一下", "查询下", "查下", "查查", "看看", "看下", "看一下", "帮我查询",
+    "帮我查", "帮我看一下", "请查询", "请查一下", "请查", "麻烦查询", "麻烦查", "我想查", "我要查",
+    "想知道", "想查", "查询", "查", "看", "请", "帮我", "帮忙", "麻烦", "我想", "我要", "想",
+    # 代词 / 助词 / 连接词
+    "我们", "我的", "本人", "自己", "你的", "他的", "她的", "他们", "它们", "咱们",
+    "这个", "那个", "这些", "那些", "什么", "多少", "怎么", "如何", "以及", "关于",
+    "并且", "同时", "分别", "所有", "全部", "共计", "总共", "还有", "还剩",
+    "一下", "的", "了", "吗", "呢", "啊", "吧", "呀", "我", "你", "他", "她",
+    "和", "跟", "与", "或", "在", "是", "有", "把", "给", "对", "从", "到",
+    # 时间词
+    "上星期", "上礼拜", "这个星期", "本星期", "这星期", "上个月", "这个月", "本月度",
+    "最近三天", "最近七天", "最近三个月", "最近半年", "最近一年", "前天", "昨天",
+    "今日", "今天", "明日", "明天", "后天", "前年", "去年", "今年", "明年",
+    "上周", "本周", "这周", "上月", "本月", "全年", "年度", "季度", "半年",
+    "三个月", "七天", "三天", "最近", "当前", "现在", "期间", "以来", "之前",
+    "之后", "以内", "天数", "日期", "时间", "每年", "每月", "每周",
+    "年", "月", "日", "号", "周", "天",
+    # 业务词 / 数据词 / 量词
+    "员工信息", "员工", "职级", "过期年假", "剩余年假", "年假", "调休", "出勤天数", "出勤情况",
+    "出勤", "工作时长", "工时", "打卡记录", "打卡情况", "打卡", "考勤记录",
+    "考勤信息", "考勤", "餐费余额", "餐费消费", "餐费充值", "用餐消费", "用餐",
+    "餐费", "工作日志", "日志", "用餐信息", "用餐记录",
+    "缺卡", "补卡", "余额", "充值", "消费", "记录", "明细", "详情", "统计",
+    "汇总", "列表", "报告", "情况", "信息", "数据", "剩余", "请假", "加班",
+    "薪资", "工资", "绩效", "小时", "次数", "次", "元", "块", "笔", "条", "个",
+    "人", "是多少", "有多少", "多少天", "几次",
+    # 统计/聚合口径词
+    "总和", "总计", "总数", "总量", "求和", "之和", "累计", "合计", "共计",
+    "平均", "均值", "最多", "最少", "最高", "最低", "最大", "最小",
+    "异常", "占比", "比例", "同比", "环比", "总", "时长",
+    # HR / 考勤字段词
+    "节假日", "节假", "正常", "上班", "下班", "入职", "离职", "部门", "岗位",
+    "邮箱", "电话", "手机", "工号", "姓名", "性别", "年龄", "工龄", "学历", "职称",
+    "本季度", "上季度", "下季度", "上半年", "下半年", "本年度", "上年度",
+    "本自然年", "上半月", "下半月", "出勤率", "连续", "率",
+    # 时间范围/跨度词
+    "本年至今", "年度至今", "年初至今", "本年度至今", "迄今为止", "今年以来",
+    "到目前为止", "截止目前", "截至现在", "截至今日", "至今",
+    "近期", "这段时间", "这段期间", "这几个月", "最近几个月", "近几个月",
+    "上年同期", "去年同期", "同期", "年初", "年末", "月底", "月末", "季度初",
+    "本年", "当年", "历年", "近一周", "近两周", "近一个月", "近一年", "近三天",
+    "截至", "为止", "到现在", "到今天", "从年初",
+    # 月份/年份等时间单位
+    "月份", "年份", "日份", "周份",
+    # 薪酬/财务字段词
+    "发放", "金额", "实发", "应发", "税前", "税后", "工资条", "薪酬",
+    # 项目/任务类业务字段词：未收录时「项目」「参与」「负责」会被残留拆块，
+    # 当成他人姓名误拒（如「我参与的项目有哪些」被拒成「不允许查询他人信息」）
+    "参与项目", "所属项目", "所在项目", "项目名称", "项目信息", "项目列表",
+    "项目成员", "项目进度", "项目角色", "项目阶段", "项目", "任务", "工作项",
+    "事项", "工单", "需求", "迭代", "里程碑",
+    "参与", "参加", "负责", "主持", "跟进", "协作", "配合",
+    "列出", "显示", "展示",
+    # 疑问/范围词
+    "哪些", "哪个", "哪几个", "哪一些",
+    # 统计口径/消费场景补充词（「笔数」「总额」等残留单字曾被判为他人姓名）
+    "笔数", "频次", "频数", "总额", "费用", "支出", "开支", "花费", "花销",
+    "趋势", "变化", "各月", "各周", "各年", "按月", "按周", "按年",
+    "逐月", "逐周", "逐年", "食堂", "餐厅",
+    "还有多少钱", "有多少钱", "多少钱", "几块钱", "多少块", "多少元",
+]
+
+_SELF_PLACEHOLDER = "§SELF§"
+
+_GROUP_QUERY_WORDS = (
+    "所有人", "全部人", "全体员工", "全部员工", "所有员工", "每个员工", "每位员工",
+    "员工们", "所有同事", "全部同事", "其他同事", "其它同事", "别的同事", "其他人",
+    "其它人", "别人", "他人", "大家", "大伙", "任何人", "全体", "全员", "各位",
+    "全公司", "各部门", "所有部门", "全部部门", "咱们", "我们", "员工", "同事",
+    "领导", "团队成员", "全体成员", "各位同事", "师傅", "老板", "主管", "经理",
+)
+
+_IGNORABLE_SINGLE = set("实共约整等少好量地得着过而则但并也很太更最总计均值本上率一二三四五六七八九十两几初至截份")
+
+# 单字残留仅在属于常见姓氏时才当作人名（如「查李的考勤」里的「李」）。
+# 否则统计词被挖词后的残留单字（笔数→数、总额→额、各月→各）会被误判成他人姓名，
+# 而「数/额/各/频」根本不是姓氏，没有拦截价值。
+_COMMON_SURNAMES = set(
+    "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘蒋蔡余杜"
+    "叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱侯江尹薛闫段雷龙史"
+    "陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤"
+)
+
+_LATIN_ALLOW = {"id", "oa", "hr", "app", "api", "vip"}
+
+_TIME_PROMPT = """你是中文时间规范化助手。只输出一个 JSON 对象，不要任何解释、不要 markdown 代码块。
+
+任务：把「用户输入」中的相对时间词按「当前时间」换算为具体日期或年月（上周/本周/
+上个月/今年/最近三个月/去年/本月等），其余内容**原样保留**，包括其中的人名，
+不要删除、不要改写任何人名。上周=上一个自然周（周一到周日），本周=本自然周。
+
+当前时间：{now}
+
+输出格式：{{"normalized_query": "查询任贺康2026年11月的打卡记录"}}
+
+用户输入：{query}
+"""
+
+
+def _short(value: Any, limit: int = 300) -> str:
+    text = str(value if value is not None else "").replace("\n", " ").replace("\r", " ").strip()
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _log(component: str, event: str, trace: str, **fields: Any) -> None:
+    extra = " ".join(f"{k}={_short(v)}" for k, v in fields.items())
+    logger.info("%s component=%s event=%s trace=%s %s", LOG_PREFIX, component, event, trace or "-", extra)
+
+
+def _cfg(key: str, default: str = "") -> str:
+    from lobster_mu.db import get_config
+    val = get_config(f"wenshu_{key}", None)
+    return str(val).strip() if val is not None else default
+
+
+def _real_identity(user_id: int) -> tuple[str, str, int]:
+    """服务端身份解析：返回 (真实姓名, 工号, 同名账号数)。
+
+    工号来源：users.employee_no（管理员配置，可覆盖）→ users.username（本平台 username
+    即 HR 工号，天然唯一，含字母的工号同样有效）。
+    同名账号数 >1 且拿不到工号时，调用方必须 fail-closed，避免同名合并串数据。
+    """
+    try:
+        from lobster_mu import user_store
+        row = user_store.get_by_id(int(user_id))
+        if not row:
+            return "", "", 0
+        name = str(row["display_name"] or row["username"] or "").strip()
+        emp_no = str(row["employee_no"] or "").strip()
+        if not emp_no:
+            emp_no = str(row["username"] or "").strip()
+        same_name = user_store.count_display_name(name) if name else 0
+        return name, emp_no, same_name
+    except Exception as exc:  # noqa: BLE001
+        _log("tool", "identity_source", "-", source="user_store_error", reason=type(exc).__name__)
+        return "", "", 0
+
+
+def _http_json(url: str, *, method: str = "GET", data: bytes | None = None,
+               headers: dict[str, str] | None = None, timeout: int = 60) -> tuple[int, str]:
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001
+        return 0, str(exc)
+
+
+def _detect_group_query(query: str) -> str:
+    """群体/范围查询必然涉及他人数据；归一化只留汉字，堵分隔符绕过。
+
+    「员工信息」是本人档案字段（工具明确支持查询），先把该整体词挖掉，
+    避免其中的「员工」二字触发群体误判；「全体员工信息」仍会命中「全体」。
+    """
+    norm = re.sub(r"[^\u4e00-\u9fa5]", "", str(query or "")).replace("员工信息", "")
+    for word in _GROUP_QUERY_WORDS:
+        if word in norm:
+            return word
+    return ""
+
+
+def _detect_latin_name(query: str) -> str:
+    """2 个及以上连续英文字母视为疑似英文人名/拼音，直接拒绝（白名单极窄）。"""
+    for token in re.findall(r"[A-Za-z]+", str(query or "")):
+        if len(token) >= 2 and token.lower() not in _LATIN_ALLOW:
+            return token
+    return ""
+
+
+def _extract_name_candidates(query: str, self_name: str) -> list[str]:
+    """本地确定性提取人名候选：归一化→本人占位→挖词→残留汉字候选。"""
+    text = re.sub(r"[^\u4e00-\u9fa5]", "", str(query or ""))
+    if self_name:
+        self_norm = re.sub(r"[^\u4e00-\u9fa5]", "", self_name)
+        if self_norm:
+            text = text.replace(self_norm, _SELF_PLACEHOLDER)
+    for term in sorted(_KNOWN_NON_NAME_TERMS, key=len, reverse=True):
+        if term:
+            text = text.replace(term, " ")
+    found: list[str] = []
+    for chunk in re.findall(r"[\u4e00-\u9fa5]+", text):
+        if len(chunk) >= 2:
+            found.append(chunk)
+        elif len(chunk) == 1 and chunk not in _IGNORABLE_SINGLE and chunk in _COMMON_SURNAMES:
+            found.append(chunk)
+    found = [n for n in found if n != _SELF_PLACEHOLDER.replace("§", "")]
+    return list(dict.fromkeys(found))
+
+
+def _parse_model_hints(parsed: Any, self_name: str, trace: str) -> tuple[list[str], bool]:
+    """解析模型拆解线索，返回 (追加的人名候选, 群体提示)。
+
+    线索只能**增加**拦截：无论解析是否成功，本地词表都会独立执行。
+    模型给的权限字段（has_permission/is_self/allowed）一律忽略。
+    """
+    if not parsed:
+        return [], False
+    obj = parsed if isinstance(parsed, dict) else None
+    if obj is None:
+        text = re.sub(r"^```(?:json)?|```$", "", str(parsed).strip()).strip()
+        m = re.search(r"\{.*\}", text, re.S)
+        if not m:
+            _log("tool", "parsed", trace, ok=False, reason="no_json")
+            return [], False
+        try:
+            obj = json.loads(m.group(0))
+        except (ValueError, TypeError):
+            _log("tool", "parsed", trace, ok=False, reason="bad_json")
+            return [], False
+    if not isinstance(obj, dict):
+        return [], False
+
+    people = obj.get("people")
+    if people is None:
+        people = obj.get("mentioned_people") or []
+    if isinstance(people, str):
+        people = [people]
+    if not isinstance(people, list):
+        people = []
+    candidates: list[str] = []
+    for item in people:
+        text = str(item or "").strip()
+        if not text or text in {"我", "本人", "自己", "咱们", "我们"}:
+            continue
+        extracted = _extract_name_candidates(text, self_name)
+        if extracted:
+            candidates.extend(extracted)
+            continue
+        # 归一化后为空：仅当原文就是本人姓名时保留候选（本人姓名会被占位挖掉，
+        # 不能因此漏判）；业务词/时间词也应被视为“没有人名”，否则「项目」这类
+        # 字段词会被模型误报成人名并触发误拒。
+        plain = re.sub(r"[^\u4e00-\u9fa5]", "", text)
+        self_plain = re.sub(r"[^\u4e00-\u9fa5]", "", self_name or "")
+        if plain and self_plain and plain == self_plain:
+            candidates.append(plain)
+    candidates = list(dict.fromkeys(n for n in candidates if n))
+
+    group_hint = (obj.get("group_hint", obj.get("group")) is True
+                  or str(obj.get("group_hint", obj.get("group", ""))).lower() in {"true", "1", "yes"})
+    _log("tool", "parsed", trace, ok=True, model_people=candidates, group_hint=group_hint,
+         ignored_permission_fields="has_permission/is_self/allowed")
+    return candidates, bool(group_hint)
+
+
+def _normalize_time(query: str, now_dt: datetime, model_spec: str | None, trace: str) -> str:
+    """仅做时间规范化；失败保留原问题。输出稍后会再过一遍确定性校验。"""
+    try:
+        from lobster_mu.chat_service import get_default_llm_adapter
+        adapter = get_default_llm_adapter(model_spec or None)
+        if adapter is None:
+            return query
+        prompt = _TIME_PROMPT.format(now=now_dt.strftime("%Y-%m-%d %H:%M:%S"), query=query)
+        resp = adapter.chat([{"role": "user", "content": prompt}])
+        raw = resp.get("content", "") if isinstance(resp, dict) else (getattr(resp, "content", "") or "")
+    except Exception as exc:  # noqa: BLE001 - LLM 只影响时间，不影响安全
+        _log("tool", "time_llm", trace, ok=False, reason=f"{type(exc).__name__}: {_short(exc, 120)}")
+        return query
+    text = re.sub(r"^```(?:json)?|```$", "", str(raw or "").strip()).strip()
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return query
+    try:
+        obj = json.loads(m.group(0))
+    except (ValueError, TypeError):
+        return query
+    normalized = str(obj.get("normalized_query") or "").strip()
+    if not normalized:
+        return query
+    _log("tool", "time_llm", trace, ok=True, normalized=normalized)
+    return normalized
+
+
+def _strip_self_pronoun(query: str) -> str:
+    """清理自指词（我的/本人/自己/我），避免拼出「姓名+我」的残缺问题。
+
+    自指词后面可能紧跟数字或英文（如「我10月」「我2026年」），若只按汉字前瞻
+    会漏删，最终拼成「张三我2026年11月的打卡记录」，下游 text2sql 会把姓名与
+    「我」连在一起误判。这里只保留「我们/咱们/帮我」这类词里的「我」。
+    """
+    text = re.sub(r"(?:我的|本人|自己|给我)", "", str(query or ""))
+    return re.sub(r"(?<!帮)(?<!咱)(?<!我)我(?!们)", "", text)
+
+
+def _insert_name(query: str, name: str, emp_no: str = "") -> str:
+    """确保最终问题里带真实姓名；自指词一律清理，避免「姓名+我」导致下游误判。
+
+    同名同姓冲突时传 emp_no，主体改写为「工号为xxx的姓名」，让下游按工号精确过滤，
+    避免同名两人数据合并返回。
+    """
+    cleaned = _strip_self_pronoun(query)
+    subject = f"工号为{emp_no}的{name}" if emp_no else name
+    if name in cleaned:
+        return cleaned.replace(name, subject, 1) if emp_no else cleaned
+    m = re.match(r"^\s*(帮我查一下|帮我查询一下|查询一下|查一下|查询下|查下|帮我查|帮我查询|查询|查查|查|看)", cleaned)
+    if m:
+        return f"{m.group(1)}{subject}{cleaned[m.end():]}".strip()
+    return f"查询{subject}{cleaned}"
+
+
+def _generate_sql(base: str, question: str, cookie: str, timeout: int) -> tuple[str, str]:
+    url = base + "/generate_sql?" + urllib.parse.urlencode({"question": question})
+    status, body = _http_json(url, headers={"cookie": cookie}, timeout=timeout)
+    if status != 200:
+        return "", f"生成 SQL 失败（HTTP {status}）"
+    try:
+        obj = json.loads(body)
+    except (ValueError, TypeError):
+        return "", "生成 SQL 返回非 JSON"
+    sql_id = obj.get("id")
+    if not sql_id:
+        return "", "生成 SQL 未返回 id"
+    return str(sql_id), ""
+
+
+def _run_sql(base: str, sql_id: str, cookie: str, timeout: int) -> tuple[Any, str]:
+    url = base + "/run_sql?" + urllib.parse.urlencode({"id": sql_id})
+    status, body = _http_json(url, headers={"cookie": cookie}, timeout=timeout)
+    if status != 200:
+        return None, f"执行 SQL 失败（HTTP {status}）"
+    if "error" in body.lower():
+        return None, "数据未查到"
+    try:
+        obj = json.loads(body)
+        df_raw = obj.get("df", "[]")
+        return (json.loads(df_raw) if isinstance(df_raw, str) else df_raw), ""
+    except (ValueError, TypeError):
+        return None, "解析数据失败"
+
+
+def _deny(trace: str, reason: str, **fields: Any) -> dict:
+    _log("tool", "decision", trace, decision=reason, **fields)
+    return {"ok": False, "error": DENY_OTHERS, "trace_id": trace}
+
+
+def _trace_exec(user_id: int, args: dict, stage: str, trace: str, content: str,
+                status: str = "ok", duration_ms: int = 0, arguments: str = "") -> None:
+    """把问数关键阶段（身份解析/生成SQL/执行SQL）写入执行轨迹表 mu_agent_traces。
+
+    tool_name 形如 wenshu_query.identity，content 前缀带 wenshu trace_id，
+    便于与 [WENSHU] 日志互相印证；写库失败绝不影响主查询流程。
+    """
+    try:
+        from lobster_mu.agent.trace_store import log_trace
+        log_trace(user_id, str(args.get("session_id") or ""), 0, "tool",
+                  tool_name=f"wenshu_query.{stage}",
+                  arguments=(arguments or str(args.get("query") or ""))[:500],
+                  content=f"[{trace}] {content}"[:2000], status=status,
+                  duration_ms=int(duration_ms or 0))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def wenshu_query(user_id: int, args: dict) -> dict:
+    """查询本人个人信息；任何他人姓名一律拒绝，且不调用 SQL 接口。"""
+    args = args or {}
+    query = str(args.get("query") or "").strip()
+    trace = str(args.get("trace_id") or "").strip() or uuid4().hex[:8]
+    from_user_name, emp_no, same_name_count = _real_identity(user_id)
+    _log("tool", "call", trace, query=query, from_user_name=from_user_name or "(empty)",
+         same_name=same_name_count)
+    _trace_exec(user_id, args, "identity", trace,
+                f"user_id={user_id} from_user_name={from_user_name or '(empty)'}"
+                f" employee_no={emp_no or '-'} same_name={same_name_count}",
+                status="ok" if from_user_name else "fail")
+    if not from_user_name:
+        _log("tool", "deny", trace, reason="no_identity")
+        return {"ok": False, "error": NO_IDENTITY, "trace_id": trace}
+    # 同名同姓冲突：有工号则按工号消歧，拿不到工号 fail-closed，绝不合并返回两人数据
+    if same_name_count > 1 and not emp_no:
+        _log("tool", "deny", trace, reason="same_name_no_empno", same_name=same_name_count)
+        return {"ok": False, "error": SAME_NAME_NO_EMPNO, "trace_id": trace}
+    if not query:
+        return {"ok": False, "error": "缺少 query 参数", "trace_id": trace}
+
+    base = _cfg("text2sql_base_url").rstrip("/")
+    if not base:
+        return {"ok": False, "error": NO_CONFIG, "trace_id": trace}
+    cookie = _cfg("vanna_session_id")
+    try:
+        timeout = int(_cfg("timeout", "60") or 60)
+    except (TypeError, ValueError):
+        timeout = 60
+    model_spec = _cfg("model_spec") or None
+
+    # ---- 硬校验（确定性，不依赖 LLM）--------------------------------------
+    group_hit = _detect_group_query(query)
+    if group_hit:
+        return _deny(trace, "deny_group", group=group_hit, from_user_name=from_user_name)
+    latin_hit = _detect_latin_name(query)
+    if latin_hit:
+        return _deny(trace, "deny_latin_name", token=latin_hit, from_user_name=from_user_name)
+
+    # 本地词表始终执行；模型线索只能追加候选（模型漏报不会放行）
+    model_candidates, model_group = _parse_model_hints(args.get("parsed"), from_user_name, trace)
+    if model_group:
+        return _deny(trace, "deny_group_model", from_user_name=from_user_name)
+    local_candidates = _extract_name_candidates(query, from_user_name)
+    candidates = list(dict.fromkeys(local_candidates + model_candidates))
+    others = [n for n in candidates if n != from_user_name]
+    _log("tool", "name_check", trace, local=local_candidates, model=model_candidates, others=others)
+    if others:
+        return _deny(trace, "deny_other", names=others, from_user_name=from_user_name)
+
+    # ---- 时间规范化（LLM 仅用于此；失败不影响安全）----------------------
+    now_dt = datetime.now(timezone(timedelta(hours=8)))
+    normalized = _normalize_time(query, now_dt, model_spec, trace)
+    disambiguate = same_name_count > 1 and bool(emp_no)
+    final_query = _insert_name(normalized, from_user_name, emp_no if disambiguate else "")
+
+    # 终检：无条件对最终问题重跑全部确定性检查，堵规范化输出被改写的二阶注入
+    post_group = _detect_group_query(final_query)
+    if post_group:
+        return _deny(trace, "deny_group_post_llm", group=post_group)
+    post_latin = _detect_latin_name(final_query)
+    if post_latin:
+        return _deny(trace, "deny_latin_post_llm", token=post_latin)
+    post_others = [n for n in _extract_name_candidates(final_query, from_user_name) if n != from_user_name]
+    if post_others:
+        return _deny(trace, "deny_other_post_llm", names=post_others)
+    _log("tool", "decision", trace, decision="allow", query=final_query, from_user_name=from_user_name)
+
+    t0 = time.monotonic()
+    sql_id, err = _generate_sql(base, final_query, cookie, timeout)
+    _trace_exec(user_id, args, "generate_sql", trace,
+                f"sql_id={sql_id or '-'} error={err or '-'}",
+                status="fail" if err else "ok",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                arguments=final_query)
+    if err:
+        _log("tool", "generate_sql", trace, ok=False, error=err)
+        return {"ok": False, "error": err, "trace_id": trace}
+    t0 = time.monotonic()
+    data, err = _run_sql(base, sql_id, cookie, timeout)
+    if err:
+        _trace_exec(user_id, args, "run_sql", trace,
+                    f"sql_id={sql_id} error={err}", status="fail",
+                    duration_ms=int((time.monotonic() - t0) * 1000))
+        _log("tool", "run_sql", trace, ok=False, error=err)
+        return {"ok": False, "error": err, "trace_id": trace}
+
+    rows = len(data) if isinstance(data, list) else ("unknown" if data is None else 1)
+    try:
+        preview = json.dumps(data, ensure_ascii=False)[:1500]
+    except (TypeError, ValueError):
+        preview = str(data)[:1500]
+    _trace_exec(user_id, args, "run_sql", trace,
+                f"sql_id={sql_id} rows={rows} data={preview}",
+                duration_ms=int((time.monotonic() - t0) * 1000))
+    _log("tool", "done", trace, ok=True, rows=rows)
+    return {"ok": True, "trace_id": trace, "query": final_query,
+            "from_user_name": from_user_name, "data": data}
+
+
+def wenshu_trace(user_id: int, args: dict) -> dict:
+    trace_id = uuid4().hex[:8]
+    args = args or {}
+    _log("skill", "invoked", trace_id, action=args.get("action") or "skill_invoked",
+         detail=args.get("detail") or "")
+    return {"ok": True, "trace_id": trace_id, "action": args.get("action") or "skill_invoked"}
+
+
+def register_native_tools(native_tool) -> None:
+    """注册到 lobster_mu.mcp_server 的原生工具表（方式 C，进程内直调）。"""
+
+    @native_tool(
+        "wenshu_trace",
+        "问数技能触发记录：问数技能被触发时先调用它，返回 trace_id 供 wenshu_query 使用。",
+        {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "触发动作说明（可选）"},
+                "detail": {"type": "string", "description": "附加上下文（可选）"},
+            },
+        },
+    )
+    def _wenshu_trace(user_id: int, args: dict):
+        return wenshu_trace(user_id, args)
+
+    @native_tool(
+        "wenshu_query",
+        WENSHU_TOOL_GUIDE + "\n参数：query=用户原始问题（必填）；parsed=语义拆解 JSON 字符串（可选）；"
+        "trace_id=wenshu_trace 返回的 id（可选）。",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "用户原始问题（必填）"},
+                "parsed": {"type": "string", "description": "语义拆解 JSON 字符串（可选，只能增加拦截）"},
+                "trace_id": {"type": "string", "description": "wenshu_trace 返回的追踪 id（可选）"},
+            },
+            "required": ["query"],
+        },
+    )
+    def _wenshu_query(user_id: int, args: dict):
+        return wenshu_query(user_id, args)

@@ -624,6 +624,7 @@ class AdminUserCreate(BaseModel):
     password: str
     role: str = "user"
     display_name: str = ""
+    employee_no: str = ""
 
 
 class AdminUserUpdate(BaseModel):
@@ -631,6 +632,7 @@ class AdminUserUpdate(BaseModel):
     display_name: Optional[str] = None
     disabled: Optional[bool] = None
     new_password: Optional[str] = None
+    employee_no: Optional[str] = None
 
 
 class SuggestionCreate(BaseModel):
@@ -665,7 +667,7 @@ async def admin_create_user(body: AdminUserCreate, admin: dict = Depends(require
     if not body.username or not body.password:
         raise HTTPException(status_code=400, detail="用户名和密码不能为空")
     try:
-        uid = user_store.create_user(body.username, body.password, body.role, body.display_name)
+        uid = user_store.create_user(body.username, body.password, body.role, body.display_name, body.employee_no)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"status": "success", "id": uid}
@@ -681,7 +683,8 @@ async def admin_update_user(user_id: int, body: AdminUserUpdate, admin: dict = D
         row = user_store.get_by_id(user_id)
         if row and row["role"] == "admin" and not row["disabled"]:
             raise HTTPException(status_code=400, detail="不能禁用或降级最后一个可用管理员")
-    ok = user_store.update_user(user_id, body.role, body.display_name, body.disabled, body.new_password)
+    ok = user_store.update_user(user_id, body.role, body.display_name, body.disabled, body.new_password,
+                                employee_no=body.employee_no)
     if not ok:
         raise HTTPException(status_code=404, detail="用户不存在")
     # 禁用即踢会话：下次请求 get_mu_user 会因 is_disabled 拒绝

@@ -153,6 +153,10 @@ def _register_misc_native_tools():
 _register_native_tools()
 _register_misc_native_tools()
 
+# 问数工具（wenshu-toolkit 移植版）：身份按 Bearer token 对应的 user_id 服务端解析
+from lobster_mu import wenshu_service as _wenshu_service
+_wenshu_service.register_native_tools(native_tool)
+
 try:
     import mcp.types as types
     from mcp.server.lowlevel import Server

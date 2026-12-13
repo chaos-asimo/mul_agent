@@ -63,7 +63,10 @@ def build_ppt_prompt_block(ppt_intent: bool) -> str:
 
 def build_web_search_prompt_block(search_enabled: bool, mcp_time_available: bool = False) -> str:
     """构造联网搜索能力提示词段落。仅当存在启用的搜索引擎时返回非空。
-    mcp_time_available=True 表示当前有可查询系统时间的 MCP 工具。"""
+    mcp_time_available=True 表示当前有可查询系统时间的 MCP 工具。
+
+    定位：联网搜索是**兜底路径**。必须优先使用技能/MCP 工具，只有它们不适用、
+    未返回结果或调用失败时，才允许发起联网搜索。"""
     if not search_enabled:
         return ""
     time_rule = (
@@ -72,11 +75,13 @@ def build_web_search_prompt_block(search_enabled: bool, mcp_time_available: bool
         if mcp_time_available else ""
     )
     return (
-        "\n\n【联网搜索能力 - 重要】你已接入互联网，可以搜索最新信息。"
-        "\n只要用户询问以下任何内容，你必须立刻输出搜索标记，不得先用文字解释："
-        "\n- 今天/最近/最新的新闻、天气、数据、事件、价格、赛果"
-        "\n- 你不确定或可能过时的任何信息"
-        "\n正确做法：直接输出下面这一行（独占一行，前后不要有任何其他文字）："
+        "\n\n【联网搜索能力 - 兜底路径】你已接入互联网，但联网搜索只能作为最后手段。"
+        "\n【优先级 - 必须遵守】"
+        "\n1) 任务能由「可用技能」或「MCP 工具」完成时，必须先调用技能/MCP，禁止用联网搜索代替；"
+        "\n2) 只有没有任何可用技能/MCP 能完成该任务，或它们调用失败、返回无结果时，才允许联网搜索；"
+        "\n3) 个人数据、内部系统数据、文件与脚本任务一律不搜索；纯常识/数学/编程/确定的历史问题直接回答。"
+        "\n满足上述条件且确实需要外部最新信息（新闻、天气、价格、赛果、版本发布等）时："
+        "\n直接输出下面这一行（独占一行，前后不要有任何其他文字）："
         "\n[WEB_SEARCH]搜索关键词[/WEB_SEARCH]"
         "\n关键词示例：「北京天气」「科技新闻」「AI 进展」"
         "\n【关键词规则 - 必须遵守】"
@@ -85,8 +90,7 @@ def build_web_search_prompt_block(search_enabled: bool, mcp_time_available: bool
         + time_rule +
         "\n系统收到标记后会自动搜索并把结果发给你，你再基于结果回答。"
         "\n最终回答必须引用来源（标题和URL），不要保留标记。"
-        "\n严禁说「我无法联网」「我没有实时数据」「我的知识截止」——这类话一律禁止，必须用搜索代替。"
-        "\n只有纯常识/数学/编程/确定的历史问题才直接回答不搜索。"
+        "\n确实需要联网时，严禁说「我无法联网」「我没有实时数据」「我的知识截止」——必须用搜索代替。"
     )
 
 
@@ -103,7 +107,9 @@ def build_mcp_prompt_block(mcp_tools: List[Dict[str, Any]], has_login_token: boo
         "- arguments 必须是合法 JSON，且符合对应工具的参数说明",
         "- 只能使用下面列出的工具，不要编造工具名或 server 名",
         "- 工具调用结果由系统自动回传，你再基于结果给出最终回答；最终回复中不要保留 [MCP_CALL] 标记块",
-        "- 【优先级】当任务能被下列某个 MCP 工具完成时，必须优先使用 [MCP_CALL] 调用该工具，不要改用 [NEED_SCRIPT] 编写脚本；只有当没有任何 MCP 工具能完成任务时，才考虑用脚本或其他方式",
+        "- 【优先级】当任务能被下列某个 MCP 工具完成时，必须优先使用 [MCP_CALL] 调用该工具："
+        "不要改用 [NEED_SCRIPT] 编写脚本，也不要用 [WEB_SEARCH] 联网搜索代替；"
+        "只有当没有任何 MCP 工具能完成任务时，才考虑用脚本或其他方式",
         "",
         "可用 MCP 工具：",
     ]
@@ -147,6 +153,8 @@ def build_skill_prompt_block(skills: List[Dict[str, Any]]) -> str:
         "- params 必须是合法 JSON，键名要与技能参数一致",
         "- 技能执行结果由系统自动回传，你再基于结果给出最终回答；最终回复中不要保留 [SKILL_CALL] 标记",
         "- 技能结果中若包含文件下载链接，必须原样引用（不得自行编造或修改链接中的文件名）",
+        "- 【优先级】任务匹配下列任一技能时必须优先调用该技能，不要用 [WEB_SEARCH]、脚本或其他方式代替；"
+        "只有没有匹配技能、或技能调用失败/无结果时，才考虑其他工具",
         "",
         "可用技能：",
     ]
@@ -240,7 +248,8 @@ def build_sub_agent_system_prompt(agent: Dict[str, Any], plan_block: str,
         + "\n记忆沉淀规则：若本次任务产生了值得长期记住的关键结论、用户偏好或重要事实，"
         "在回答最后单独一行输出：\n[AGENT_MEM]一句话总结[/AGENT_MEM]\n"
         "（以上标记每类最多一行，最终面向用户的正文不要包含任何标记）"
-        + web_block + mcp_block
+        # 工具优先级：MCP 在前，联网搜索作为兜底放在最后
+        + mcp_block + web_block
     )
 
 
@@ -641,6 +650,9 @@ REACT_TOOL_DIRECTIVE = (
     "本次已为你启用原生工具调用（function calling）。"
     "需要计算、搜索、调用技能/MCP/子Agent、生成PPT时，必须直接调用提供的工具函数，"
     "不要用文字描述打算做什么。"
+    "\n【工具优先级】技能（run_skill）与 MCP（call_mcp_tool）优先：任务能由某个技能或 MCP 工具完成时，"
+    "必须先调用它们；web_search 只是兜底——仅当没有适用的技能/MCP，或已调用它们但失败/无结果时，"
+    "才允许调用 web_search，禁止用 web_search 替代技能/MCP。"
     "严禁在回复中输出 [NEED_SCRIPT]、[SKILL_CALL]、[AGENT_CALL]、[MCP_CALL]、"
     "[PPT_GEN]、[WEB_SEARCH] 等方括号标记文本。"
 )

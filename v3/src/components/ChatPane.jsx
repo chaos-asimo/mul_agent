@@ -11,6 +11,44 @@ import { exportMarkdown, exportWord, exportImage } from '../utils/export'
 // 会话内用户上传原始文件/图片的读取端点（后端按 user_id 校验归属）
 const ATTACHMENT_URL = '/api/lobster-mu/chat/attachment/'
 
+// 长任务完成提示音：WebAudio 合成上扬双音，无需音频资源文件；浏览器限制自动播放时静默降级
+function playDoneChime() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext
+    if (!AC) return
+    const ctx = new AC()
+    const play = () => {
+      ;[880, 1174.66].forEach((freq, i) => {
+        const t = ctx.currentTime + i * 0.16
+        const osc = ctx.createOscillator()
+        const gain = ctx.createGain()
+        osc.type = 'sine'
+        osc.frequency.value = freq
+        gain.gain.setValueAtTime(0, t)
+        gain.gain.linearRampToValueAtTime(0.18, t + 0.02)
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.34)
+        osc.connect(gain).connect(ctx.destination)
+        osc.start(t)
+        osc.stop(t + 0.36)
+      })
+      // 播放结束后释放音频上下文，避免长会话累积
+      setTimeout(() => ctx.close().catch(() => {}), 900)
+    }
+    if (ctx.state === 'suspended') ctx.resume().then(play).catch(() => {})
+    else play()
+  } catch (e) { /* 自动播放受限时忽略，不影响会话 */ }
+}
+
+// 仅长任务正常完成时提示：有工具/Agent 执行过程或思考链，或总耗时 ≥30 秒；主动停止/失败不响
+function maybeChimeTaskDone(entry) {
+  if (entry.soundPlayed || entry.error) return
+  const elapsed = Date.now() - (entry.startTs || Date.now())
+  const isLongTask = (entry.procEvents && entry.procEvents.length > 0) || !!entry.thinking || elapsed >= 30000
+  if (!isLongTask) return
+  entry.soundPlayed = true
+  playDoneChime()
+}
+
 // ---- 应景的等待提示语：根据用户提问关键词挑选，让等待不那么枯燥 ----
 // 每条都是"正在 + 动作 + …"的口语化句式，保持一行，避免状态条过长
 const THINKING_HINTS = [
@@ -763,6 +801,9 @@ function ChatPane({
   const pendingRafRef = useRef(null)
   const [pendingConfirm, setPendingConfirm] = useState(null) // {request_id, summary, meta}
   const confirmResolverRef = useRef(null) // 当前视图所显示确认弹窗的 resolver（镜像自对应 entry）
+  // 已勾选"本次会话全部批准执行"的会话集合：键为 session_id，命中后后续高风险工具不再弹窗
+  const approveAllSessionsRef = useRef(new Set())
+  const [approveAllChecked, setApproveAllChecked] = useState(false) // 当前弹窗的勾选状态
   const sessionIdRef = useRef(sessionId) // 当前正在浏览的会话
   // 每个会话各自独立的流式任务：sid -> entry。切换会话只切换镜像显示，
   // 各会话的后台流式互不影响，可并发执行、随时切回继续查看。
@@ -826,12 +867,13 @@ function ChatPane({
         }
         return arr
       })
+      if (done) maybeChimeTaskDone(entry)
     },
     [writeMessages]
   )
 
   const finalizeEntry = useCallback(
-    (entry) => {
+    (entry, options = {}) => {
       entry.done = true
       if (!entry.finishedAt) {
         entry.finishedAt = Date.now()
@@ -849,6 +891,7 @@ function ChatPane({
         }
         return prev
       })
+      if (!options.quiet) maybeChimeTaskDone(entry)
     },
     [writeMessages]
   )
@@ -1219,11 +1262,23 @@ function ChatPane({
             }
             if (data.type === 'confirm' && data.request_id) {
               // 中等/高风险工具需要用户确认：弹窗并等待用户选择
+              const sid = data.session_id || entry.sid
+              // 已勾选"本次会话全部批准执行"：直接放行，不弹窗
+              if (approveAllSessionsRef.current.has(sid)) {
+                try {
+                  await apiPost('/chat/confirm', { request_id: data.request_id, approved: true })
+                } catch (e) {
+                  console.error('确认回调失败:', e)
+                }
+                continue
+              }
               entry.confirm = {
                 request_id: data.request_id,
                 summary: data.summary,
                 meta: data.meta || {},
+                sessionId: sid,
               }
+              setApproveAllChecked(false) // 每次新弹窗重置勾选
               syncEntryUi(entry)
               const approved = await new Promise((resolve) => {
                 entry.confirmResolve = resolve
@@ -1325,13 +1380,14 @@ function ChatPane({
       // 用户主动点击「停止」触发的 abort，不视为错误
       if (error.name === 'AbortError') {
         if (entry.content) {
-          finalizeEntry(entry)
+          // 用户主动停止：收尾但不播放完成提示音
+          finalizeEntry(entry, { quiet: true })
         }
         // 中断时 done 事件不会到达：从会话详情补拉本轮已产出文件（后端在 finally 中已挂载）
         refreshLastMessageFiles(entry.newSessionId || entry.sid)
       } else {
         console.error('发送消息失败:', error)
-        finalizeEntry(entry)
+        finalizeEntry(entry, { quiet: true })
         entry.error = `发送失败: ${error.message}`
         syncEntryUi(entry)
       }
@@ -1656,11 +1712,17 @@ function ChatPane({
             </div>
 
             {/* 底部按钮区 */}
-            <div className="px-5 py-3 border-t t-border flex items-center justify-between">
-              <span className="text-[11px] t-text-faint">
-                {pendingConfirm.meta?.risk === 'high' ? '⚠️ 高风险操作，请仔细确认' : '确认后将自动继续执行'}
-              </span>
-              <div className="flex items-center gap-2">
+            <div className="px-5 py-3 border-t t-border flex items-center justify-between gap-3">
+              <label className="flex items-center gap-2 cursor-pointer select-none min-w-0">
+                <input
+                  type="checkbox"
+                  checked={approveAllChecked}
+                  onChange={(e) => setApproveAllChecked(e.target.checked)}
+                  className="w-4 h-4 rounded border-2 t-border-strong accent-current text-t-accent cursor-pointer"
+                />
+                <span className="text-[11px] t-text-faint whitespace-nowrap">本次会话全部批准执行</span>
+              </label>
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   onClick={() => confirmResolverRef.current?.(false)}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs rounded-lg border t-border-strong t-text-2 t-hover-card transition-colors"
@@ -1669,7 +1731,12 @@ function ChatPane({
                   拒绝
                 </button>
                 <button
-                  onClick={() => confirmResolverRef.current?.(true)}
+                  onClick={() => {
+                    if (approveAllChecked && pendingConfirm?.sessionId) {
+                      approveAllSessionsRef.current.add(pendingConfirm.sessionId)
+                    }
+                    confirmResolverRef.current?.(true)
+                  }}
                   className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs rounded-lg text-white transition-colors ${
                     pendingConfirm.meta?.risk === 'high'
                       ? 't-bg-danger hover:opacity-90'

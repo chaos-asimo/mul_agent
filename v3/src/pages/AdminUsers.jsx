@@ -24,8 +24,8 @@ function AdminUsers() {
   const [error, setError] = useState('')
   const [showCreate, setShowCreate] = useState(false)
   const [editingId, setEditingId] = useState(null)
-  const [editForm, setEditForm] = useState({ role: 'user', display_name: '', new_password: '' })
-  const [createForm, setCreateForm] = useState({ username: '', password: '', role: 'user', display_name: '' })
+  const [editForm, setEditForm] = useState({ role: 'user', display_name: '', new_password: '', employee_no: '' })
+  const [createForm, setCreateForm] = useState({ username: '', password: '', role: 'user', display_name: '', employee_no: '' })
 
   const loadUsers = useCallback(async () => {
     setLoading(true)
@@ -75,7 +75,7 @@ function AdminUsers() {
       const result = await apiPost('/admin/users', createForm)
       if (result.status === 'success') {
         setShowCreate(false)
-        setCreateForm({ username: '', password: '', role: 'user', display_name: '' })
+        setCreateForm({ username: '', password: '', role: 'user', display_name: '', employee_no: '' })
         loadUsers()
       } else {
         setError(result.message || result.detail || '创建失败')
@@ -87,13 +87,13 @@ function AdminUsers() {
 
   const startEdit = (u) => {
     setEditingId(u.id)
-    setEditForm({ role: u.role, display_name: u.display_name || '', new_password: '' })
+    setEditForm({ role: u.role, display_name: u.display_name || '', new_password: '', employee_no: u.employee_no || '' })
   }
 
   const handleUpdate = async (userId) => {
     setError('')
     try {
-      const payload = { role: editForm.role, display_name: editForm.display_name }
+      const payload = { role: editForm.role, display_name: editForm.display_name, employee_no: editForm.employee_no }
       if (editForm.new_password) payload.new_password = editForm.new_password
       const result = await apiPut(`/admin/users/${userId}`, payload)
       if (result.status === 'success') {
@@ -721,7 +721,7 @@ function AdminUsers() {
         {showCreate && (
           <form
             onSubmit={handleCreate}
-            className="mb-4 p-4 t-bg-panel border t-border rounded-xl grid grid-cols-1 md:grid-cols-5 gap-3 items-end"
+            className="mb-4 p-4 t-bg-panel border t-border rounded-xl grid grid-cols-1 md:grid-cols-6 gap-3 items-end"
           >
             <div>
               <label className="block text-xs t-text-muted mb-1">用户名 *</label>
@@ -762,6 +762,15 @@ function AdminUsers() {
                 value={createForm.display_name}
                 onChange={(e) => setCreateForm({ ...createForm, display_name: e.target.value })}
                 placeholder="昵称（可选）"
+              />
+            </div>
+            <div>
+              <label className="block text-xs t-text-muted mb-1">工号</label>
+              <input
+                className={inputCls + ' w-full'}
+                value={createForm.employee_no}
+                onChange={(e) => setCreateForm({ ...createForm, employee_no: e.target.value })}
+                placeholder="HR 工号（同名消歧）"
               />
             </div>
             <div className="flex gap-2">
@@ -820,6 +829,12 @@ function AdminUsers() {
                             onChange={(e) => setEditForm({ ...editForm, display_name: e.target.value })}
                             placeholder="显示名"
                           />
+                          <input
+                            className={inputCls + ' w-24'}
+                            value={editForm.employee_no}
+                            onChange={(e) => setEditForm({ ...editForm, employee_no: e.target.value })}
+                            placeholder="工号"
+                          />
                           <select
                             className={inputCls}
                             value={editForm.role}
@@ -848,6 +863,9 @@ function AdminUsers() {
                       ) : (
                         <div className="flex items-center gap-2">
                           <span>{u.display_name || '-'}</span>
+                          {u.employee_no && (
+                            <span className="text-xs t-text-faint">工号 {u.employee_no}</span>
+                          )}
                           <span
                             className={`text-xs px-2 py-0.5 rounded-full border ${
                               u.role === 'admin' ? 't-badge-accent' : 't-badge-neutral'

@@ -950,12 +950,8 @@ def _execute_sub_agent(user_id: int, agent: Dict[str, Any], task: str,
             rounds_content.append(content)
 
             tool_blocks = []
-            if can_search and "[WEB_SEARCH]" in content:
-                q = _parse_web_search(content)
-                if q:
-                    events.append(f"🔍 联网搜索: {q}")
-                    res_text = _run_web_search_sync(q, keep_time=_user_specified_time(task))
-                    tool_blocks.append("联网搜索结果：\n" + (res_text or "（未获取到有效结果，请基于已有知识回答）"))
+            # 工具优先级：MCP 先执行，联网搜索只在 MCP 不可用/全部失败时兜底
+            mcp_ok = False
             if can_mcp and "[MCP_CALL]" in content:
                 for idx, call in enumerate(_parse_mcp_calls(content), 1):
                     if not call.get("raw_ok"):
@@ -964,7 +960,14 @@ def _execute_sub_agent(user_id: int, agent: Dict[str, Any], task: str,
                     label = f"{call['server']}/{call['tool']}"
                     events.append(f"🔧 调用工具: {label}")
                     ok, txt = _run_mcp_call_sync(user_id, call, ctx)
+                    mcp_ok = mcp_ok or ok
                     tool_blocks.append(f"[MCP工具 {label}] {'结果' if ok else '调用失败'}：\n{txt}")
+            if can_search and "[WEB_SEARCH]" in content and not mcp_ok:
+                q = _parse_web_search(content)
+                if q:
+                    events.append(f"🔍 联网搜索: {q}")
+                    res_text = _run_web_search_sync(q, keep_time=_user_specified_time(task))
+                    tool_blocks.append("联网搜索结果：\n" + (res_text or "（未获取到有效结果，请基于已有知识回答）"))
 
             if not tool_blocks:
                 final_content = content
@@ -1786,6 +1789,11 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                 web_search_enabled = False
             web_search_block = _build_web_search_prompt_block(
                 web_search_enabled, _mcp_has_time_tool(mcp_tools_main))
+            # 联网搜索不可用时，不执行搜索意图预检，避免把失败结果塞进上下文
+            # 注意：必须用独立变量，直接给外层 tool_call 赋值会把它变成生成器局部变量，
+            # 导致 UnboundLocalError（cannot access local variable 'tool_call'）。
+            _search_intent_blocked = bool(
+                tool_call and tool_call.get("tool") in ("search", "web_search") and not web_search_enabled)
         # 技能清单始终注入（含带附件/图片的请求——技能常需处理用户上传的文件，
         # 否则模型看不到技能 ID 与标记格式，只会"口头声称"在调用技能）
         try:
@@ -1795,9 +1803,10 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
             print(f"[DEBUG] 技能清单发现失败，跳过注入: {_e}")
             skill_block = ""
         ppt_block = _build_ppt_prompt_block(ppt_intent)
-        effective_system_prompt = system_prompt + web_search_block + agent_block + mcp_block + skill_block + ppt_block
+        # 工具优先级：技能/MCP/Agent 提示块在前，联网搜索作为兜底最后注入
+        effective_system_prompt = system_prompt + agent_block + mcp_block + skill_block + ppt_block + web_search_block
         try:
-            if tool_call:
+            if tool_call and not _search_intent_blocked:
                 tool_name = tool_call.get("tool")
                 tool_desc = {"exec": "执行命令", "read_file": "读取文件", "list_dir": "列出目录", "search": "网页搜索",
                              "script_create": "创建脚本", "script_execute": "执行脚本", "script_list": "列出脚本",
@@ -1954,6 +1963,12 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                         pass
                     # 注意：不可命名为 tools，会遮蔽模块级 tools 导入
                     tool_schemas = get_tool_schema_list()
+                    # 搜索引擎未启用时不下发 web_search，避免模型把兜底工具当成常规路径
+                    if not _web_search_available():
+                        tool_schemas = [
+                            t for t in tool_schemas
+                            if (t.get("function") or {}).get("name") != "web_search"
+                        ]
                     ctx_local = {"user_id": user_id, "session_id": session_id}
                     # 复杂任务强制先规划：由复杂度分类 + 步骤词/实体数启发式决定
                     _require_plan = requires_planning(
@@ -2396,11 +2411,22 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                     yield "data: " + json.dumps({'success': True, 'content': _gen_fail, 'session_id': session_id}) + "\n\n"
                     full_response = (full_response + "\n\n" + _gen_fail).strip()
 
+            # ===== 标记统一预解析：技能 / MCP / 子Agent 优先执行，联网搜索只做兜底 =====
+            # 之前各分支边执行边改写 full_response，后面的分支会找不到标记
+            # （例如联网搜索先执行会把 [MCP_CALL]/[SKILL_CALL] 一起吞掉）。
+            # 这里一次性解析全部标记，后续分支只基于解析结果执行，优先级与顺序才稳定。
+            _agent_marker_calls = _parse_agent_calls(full_response) if "[AGENT_CALL]" in full_response else []
+            _mcp_marker_calls = _parse_mcp_calls(full_response) if "[MCP_CALL]" in full_response else []
+            _skill_marker_calls = _parse_skill_calls(full_response) if "[SKILL_CALL]" in full_response else []
+            _search_marker_query = _parse_web_search(full_response) if "[WEB_SEARCH]" in full_response else ""
+            # 技能/MCP/子Agent 任一执行成功即视为“前面的路径已走通”，搜索不再兜底
+            _tool_path_ok = False
+
             # ============ 多Agent编排分支 ============
-            if not request.files and not has_images and "[AGENT_CALL]" in full_response:
+            if not request.files and not has_images and _agent_marker_calls:
                 _trace_marker(user_id, session_id, "delegate_agent", "[AGENT_CALL] 标记触发子 Agent")
                 from lobster_mu import agent_store
-                agent_calls = _parse_agent_calls(full_response)
+                agent_calls = _agent_marker_calls
                 # 去除标记块（最终答复以二次生成为准）
                 full_response = AGENT_CALL_PATTERN.sub("", full_response).strip()
                 agents_list = agent_store.list_agents(user_id)
@@ -2423,6 +2449,7 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                     yield "data: " + json.dumps({'success': True, 'content': f"\n{avatar} 正在调用子Agent「{name}」执行任务...\n", 'session_id': session_id}) + "\n\n"
                     sub_res = _execute_sub_agent(user_id, sub, call["task"], ctx=ctx)
                     if sub_res.get("success"):
+                        _tool_path_ok = True
                         for ev in (sub_res.get("events") or []):
                             yield "data: " + json.dumps({'success': True, 'content': f"{avatar} {ev}\n", 'session_id': session_id}) + "\n\n"
                         result_text = sub_res.get("result") or "（子Agent未返回内容）"
@@ -2509,11 +2536,187 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                         yield "data: " + json.dumps({'success': True, 'content': fail_msg + "\n\n", 'session_id': session_id}) + "\n\n"
                         full_response = (full_response + "\n\n" + fail_msg).strip()
 
-            # ============ 联网搜索分支 ============
-            if not request.files and not has_images and "[WEB_SEARCH]" in full_response and web_search_enabled:
-                _trace_marker(user_id, session_id, "web_search", "[WEB_SEARCH] 标记触发联网搜索")
+            # ============ MCP 外部工具调用分支（优先于联网搜索） ============
+            if not request.files and not has_images and _mcp_marker_calls:
+                _trace_marker(user_id, session_id, "call_mcp_tool", "[MCP_CALL] 标记触发 MCP 工具")
+                from lobster_mu import mcp_client
+                mcp_calls = _mcp_marker_calls
+                # 去除标记块（最终答复以二次生成为准）
+                full_response = MCP_CALL_PATTERN.sub("", full_response).strip()
+                mcp_result_blocks = []
+                for idx, call in enumerate(mcp_calls, 1):
+                    if not call.get("raw_ok"):
+                        err_msg = f"第 {idx} 个 MCP 调用标记格式错误（不是合法 JSON），已跳过。原始内容: {call.get('raw', '')[:100]}"
+                        yield "data: " + json.dumps({'success': True, 'content': f"⚠️ {err_msg}\n\n", 'session_id': session_id}) + "\n\n"
+                        mcp_result_blocks.append(f"[调用 {idx}] 失败: {err_msg}")
+                        continue
+                    label = f"{call['server']}/{call['tool']}"
+                    yield "data: " + json.dumps({'success': True, 'content': f"\n🔧 正在调用 MCP 工具: {label}...\n", 'session_id': session_id}) + "\n\n"
+                    yield "data: " + json.dumps({'success': True, 'session_id': session_id, 'type': 'status', 'text': f'🔌 正在调用 MCP 工具 {label}...'}) + "\n\n"
+                    call_args = _inject_ctx(call["arguments"] or {}, ctx)
+                    mcp_res = mcp_client.call_tool(user_id, call["server"], call["tool"], call_args)
+                    if mcp_res.get("success"):
+                        _tool_path_ok = True
+                        result_text = mcp_res.get("result") or ""
+                        yield "data: " + json.dumps({'success': True, 'content': f"📋 MCP 工具 {label} 调用成功，正在整理结果...\n\n", 'session_id': session_id}) + "\n\n"
+                        mcp_result_blocks.append(
+                            f"[调用 {idx}] 工具: {label}\n参数: {json.dumps(call['arguments'], ensure_ascii=False)[:500]}\n"
+                            f"结果:\n{result_text[:20000]}"
+                        )
+                    else:
+                        err = mcp_res.get("error") or "未知错误"
+                        yield "data: " + json.dumps({'success': True, 'content': f"❌ MCP 工具 {label} 调用失败: {err}\n\n", 'session_id': session_id}) + "\n\n"
+                        mcp_result_blocks.append(f"[调用 {idx}] 工具: {label}\n调用失败: {err}")
+
+                if mcp_result_blocks:
+                    mcp_summary = "\n\n".join(mcp_result_blocks)
+                    interpret_prompt = build_mcp_interpret_prompt(request.message, mcp_summary)
+                    interpret_messages = adapter.create_prompt(
+                        MCP_INTERPRET_SYSTEM,
+                        interpret_prompt, []
+                    )
+                    # 二次生成流串联两种过滤器，防止任一标记泄漏给前端
+                    mcp_secondary_filter = _McpMarkerFilter()
+                    ws_mcp_filter = _WebSearchMarkerFilter()
+                    mcp_final = ""
+
+                    def _mcp_emit(safe_text: str):
+                        if safe_text:
+                            return "data: " + json.dumps({'success': True, 'content': safe_text, 'session_id': session_id}) + "\n\n"
+                        return ""
+
+                    for chunk in adapter.chat_stream(interpret_messages):
+                        if isinstance(chunk, dict):
+                            content = chunk.get("content", "")
+                        else:
+                            content = str(chunk)
+                        if content and not content.startswith("{\"__stats__\""):
+                            safe = ws_mcp_filter.feed(mcp_secondary_filter.feed(content))
+                            mcp_final += safe
+                            ev = _mcp_emit(safe)
+                            if ev:
+                                yield ev
+                    tail = ws_mcp_filter.feed(mcp_secondary_filter.flush()) + ws_mcp_filter.flush()
+                    mcp_final += tail
+                    ev = _mcp_emit(tail)
+                    if ev:
+                        yield ev
+                    if mcp_final.strip():
+                        full_response = mcp_final.strip()
+
+            # ============ 技能(Skill)调用分支（优先于联网搜索；允许带附件） ============
+            if _skill_marker_calls:
+                _trace_marker(user_id, session_id, "run_skill", "[SKILL_CALL] 标记触发技能调用")
+                from lobster_mu import skill_store
+                skill_calls = _skill_marker_calls
+                full_response = SKILL_CALL_PATTERN.sub("", full_response).strip()
+                skill_result_blocks = []
+                for idx, call in enumerate(skill_calls, 1):
+                    if not call.get("raw_ok"):
+                        err_msg = f"第 {idx} 个技能调用标记格式错误（不是合法 JSON），已跳过。"
+                        yield "data: " + json.dumps({'success': True, 'content': f"⚠️ {err_msg}\n\n", 'session_id': session_id}) + "\n\n"
+                        skill_result_blocks.append(f"[技能 {idx}] 失败: {err_msg}")
+                        continue
+                    sid = call["skill_id"]
+                    _skill_obj = skill_store.resolve(user_id, sid)
+                    sname = (_skill_obj or {}).get("name") or sid
+                    yield "data: " + json.dumps({'success': True, 'content': f"\n🔧 正在执行技能: {sname}（多步骤技能可能需要几分钟，下方为实时进度）\n", 'session_id': session_id}) + "\n\n"
+                    yield "data: " + json.dumps({'success': True, 'session_id': session_id, 'type': 'status', 'text': f'🧩 正在执行技能 {sname}...'}) + "\n\n"
+                    # 注入原始请求与附件文本作为技能素材（模型 params 通常只给主题，缺实际内容）
+                    call_params = dict(call.get("params") or {})
+                    _material_parts = []
+                    if request.message:
+                        _material_parts.append("用户需求: " + request.message)
+                    if file_info:
+                        _material_parts.append("附件内容:\n" + "".join(file_info))
+                    if _material_parts and "_material" not in call_params:
+                        call_params["_material"] = "\n\n".join(_material_parts)
+                    # 后台线程执行技能 + 队列轮询：代理循环每步的执行情况实时推给前端
+                    import queue as _queue
+                    import threading as _threading
+                    progress_q = _queue.Queue()
+
+                    def _emit_progress(text):
+                        try:
+                            progress_q.put(str(text))
+                        except Exception:
+                            pass
+
+                    _holder = {}
+
+                    def _run_skill():
+                        try:
+                            _holder['res'] = skill_store.execute(user_id, sid, call_params, _emit_progress)
+                        except Exception as _e:
+                            _holder['res'] = {"success": False, "error": f"技能执行异常: {_e}"}
+
+                    _t = _threading.Thread(target=_run_skill, daemon=True)
+                    _t.start()
+
+                    def _sse(msg):
+                        return "data: " + json.dumps({'success': True, 'content': msg, 'session_id': session_id}) + "\n\n"
+                    while _t.is_alive():
+                        try:
+                            yield _sse(progress_q.get(timeout=0.5))
+                        except _queue.Empty:
+                            pass
+                    while not progress_q.empty():
+                        yield _sse(progress_q.get_nowait())
+                    res = _holder.get('res') or {"success": False, "error": "技能执行未返回结果"}
+                    if res.get("success"):
+                        _tool_path_ok = True
+                        _n_files = len(res.get("generated_files") or [])
+                        _done = f"📋 技能 {sname} 执行完成" + (f"，生成 {_n_files} 个产物文件" if _n_files else "") + "。\n\n"
+                        yield _sse(_done)
+                        skill_result_blocks.append(
+                            f"[技能 {idx}] {sname} (id={sid})\n参数: {json.dumps(call.get('params') or {}, ensure_ascii=False)[:500]}\n"
+                            f"结果:\n{str(res.get('result', ''))[:4000]}"
+                        )
+                    else:
+                        err = res.get("error") or "未知错误"
+                        yield _sse(f"❌ 技能 {sname} 执行失败: {err}\n\n")
+                        skill_result_blocks.append(f"[技能 {idx}] {sname} (id={sid})\n执行失败: {err}")
+                if skill_result_blocks:
+                    skill_summary = "\n\n".join(skill_result_blocks)
+                    # 把技能执行结果实时流式输出（此前仅入库，导致需刷新才可见），
+                    # 并做一次二次生成，让最终回答自然呈现且与入库内容一致。
+                    interpret_prompt = build_skill_interpret_prompt(request.message, skill_summary)
+                    interpret_messages = adapter.create_prompt(
+                        SKILL_INTERPRET_SYSTEM,
+                        interpret_prompt, []
+                    )
+                    skill_final = ""
+                    _skill_file_filter = _FileLinkFilter(user_id)
+                    for chunk in adapter.chat_stream(interpret_messages):
+                        if isinstance(chunk, dict):
+                            content = chunk.get("content", "")
+                        else:
+                            content = str(chunk)
+                        if content and not content.startswith("{\"__stats__\""):
+                            _safe = _skill_file_filter.feed(content)
+                            if _safe:
+                                skill_final += _safe
+                                yield "data: " + json.dumps({'success': True, 'content': _safe, 'session_id': session_id}) + "\n\n"
+                    _skill_tail = _skill_file_filter.flush()
+                    if _skill_tail:
+                        skill_final += _skill_tail
+                        yield "data: " + json.dumps({'success': True, 'content': _skill_tail, 'session_id': session_id}) + "\n\n"
+                    if skill_final.strip():
+                        full_response = skill_final.strip()
+                    else:
+                        # 二次生成无输出时，退化为直接展示原始结果（仍需推给前端）
+                        fallback = "\n\n" + skill_summary
+                        full_response = (full_response + fallback).strip()
+                        yield "data: " + json.dumps({'success': True, 'content': fallback, 'session_id': session_id}) + "\n\n"
+
+            # ============ 联网搜索分支（兜底：技能/MCP/子Agent 都没走通才执行） ============
+            # 技能/MCP/子Agent 任一成功 -> _tool_path_ok=True，直接丢弃搜索标记，
+            # 不再发起联网搜索；只有前面的路径全部未命中或失败时才搜索。
+            if (not request.files and not has_images and _search_marker_query
+                    and web_search_enabled and not _tool_path_ok):
+                _trace_marker(user_id, session_id, "web_search", "[WEB_SEARCH] 标记触发联网搜索（兜底）")
                 search_query = _clean_search_query(
-                    _parse_web_search(full_response),
+                    _search_marker_query,
                     keep_time=_user_specified_time(request.message))
                 if search_query:
                     yield "data: " + json.dumps({'success': True, 'content': f"\n🔍 正在搜索: {search_query}...\n", 'session_id': session_id}) + "\n\n"
@@ -2582,177 +2785,6 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                             yield "data: " + json.dumps({'success': True, 'content': "⚠️ 未搜索到有效结果，将基于已有知识回答\n\n", 'session_id': session_id}) + "\n\n"
                     else:
                         yield "data: " + json.dumps({'success': True, 'content': "⚠️ 未获得搜索结果，将基于已有知识回答\n\n", 'session_id': session_id}) + "\n\n"
-
-            # ============ MCP 外部工具调用分支 ============
-            if not request.files and not has_images and "[MCP_CALL]" in full_response:
-                _trace_marker(user_id, session_id, "call_mcp_tool", "[MCP_CALL] 标记触发 MCP 工具")
-                from lobster_mu import mcp_client
-                mcp_calls = _parse_mcp_calls(full_response)
-                # 去除标记块（最终答复以二次生成为准）
-                full_response = MCP_CALL_PATTERN.sub("", full_response).strip()
-                mcp_result_blocks = []
-                for idx, call in enumerate(mcp_calls, 1):
-                    if not call.get("raw_ok"):
-                        err_msg = f"第 {idx} 个 MCP 调用标记格式错误（不是合法 JSON），已跳过。原始内容: {call.get('raw', '')[:100]}"
-                        yield "data: " + json.dumps({'success': True, 'content': f"⚠️ {err_msg}\n\n", 'session_id': session_id}) + "\n\n"
-                        mcp_result_blocks.append(f"[调用 {idx}] 失败: {err_msg}")
-                        continue
-                    label = f"{call['server']}/{call['tool']}"
-                    yield "data: " + json.dumps({'success': True, 'content': f"\n🔧 正在调用 MCP 工具: {label}...\n", 'session_id': session_id}) + "\n\n"
-                    yield "data: " + json.dumps({'success': True, 'session_id': session_id, 'type': 'status', 'text': f'🔌 正在调用 MCP 工具 {label}...'}) + "\n\n"
-                    call_args = _inject_ctx(call["arguments"] or {}, ctx)
-                    mcp_res = mcp_client.call_tool(user_id, call["server"], call["tool"], call_args)
-                    if mcp_res.get("success"):
-                        result_text = mcp_res.get("result") or ""
-                        yield "data: " + json.dumps({'success': True, 'content': f"📋 MCP 工具 {label} 调用成功，正在整理结果...\n\n", 'session_id': session_id}) + "\n\n"
-                        mcp_result_blocks.append(
-                            f"[调用 {idx}] 工具: {label}\n参数: {json.dumps(call['arguments'], ensure_ascii=False)[:500]}\n"
-                            f"结果:\n{result_text[:20000]}"
-                        )
-                    else:
-                        err = mcp_res.get("error") or "未知错误"
-                        yield "data: " + json.dumps({'success': True, 'content': f"❌ MCP 工具 {label} 调用失败: {err}\n\n", 'session_id': session_id}) + "\n\n"
-                        mcp_result_blocks.append(f"[调用 {idx}] 工具: {label}\n调用失败: {err}")
-
-                if mcp_result_blocks:
-                    mcp_summary = "\n\n".join(mcp_result_blocks)
-                    interpret_prompt = build_mcp_interpret_prompt(request.message, mcp_summary)
-                    interpret_messages = adapter.create_prompt(
-                        MCP_INTERPRET_SYSTEM,
-                        interpret_prompt, []
-                    )
-                    # 二次生成流串联两种过滤器，防止任一标记泄漏给前端
-                    mcp_secondary_filter = _McpMarkerFilter()
-                    ws_mcp_filter = _WebSearchMarkerFilter()
-                    mcp_final = ""
-
-                    def _mcp_emit(safe_text: str):
-                        if safe_text:
-                            return "data: " + json.dumps({'success': True, 'content': safe_text, 'session_id': session_id}) + "\n\n"
-                        return ""
-
-                    for chunk in adapter.chat_stream(interpret_messages):
-                        if isinstance(chunk, dict):
-                            content = chunk.get("content", "")
-                        else:
-                            content = str(chunk)
-                        if content and not content.startswith("{\"__stats__\""):
-                            safe = ws_mcp_filter.feed(mcp_secondary_filter.feed(content))
-                            mcp_final += safe
-                            ev = _mcp_emit(safe)
-                            if ev:
-                                yield ev
-                    tail = ws_mcp_filter.feed(mcp_secondary_filter.flush()) + ws_mcp_filter.flush()
-                    mcp_final += tail
-                    ev = _mcp_emit(tail)
-                    if ev:
-                        yield ev
-                    if mcp_final.strip():
-                        full_response = mcp_final.strip()
-
-            # ============ 技能(Skill)调用分支（允许带附件：技能常需处理用户上传的文件） ============
-            if "[SKILL_CALL]" in full_response:
-                _trace_marker(user_id, session_id, "run_skill", "[SKILL_CALL] 标记触发技能调用")
-                from lobster_mu import skill_store
-                skill_calls = _parse_skill_calls(full_response)
-                full_response = SKILL_CALL_PATTERN.sub("", full_response).strip()
-                skill_result_blocks = []
-                for idx, call in enumerate(skill_calls, 1):
-                    if not call.get("raw_ok"):
-                        err_msg = f"第 {idx} 个技能调用标记格式错误（不是合法 JSON），已跳过。"
-                        yield "data: " + json.dumps({'success': True, 'content': f"⚠️ {err_msg}\n\n", 'session_id': session_id}) + "\n\n"
-                        skill_result_blocks.append(f"[技能 {idx}] 失败: {err_msg}")
-                        continue
-                    sid = call["skill_id"]
-                    _skill_obj = skill_store.resolve(user_id, sid)
-                    sname = (_skill_obj or {}).get("name") or sid
-                    yield "data: " + json.dumps({'success': True, 'content': f"\n🔧 正在执行技能: {sname}（多步骤技能可能需要几分钟，下方为实时进度）\n", 'session_id': session_id}) + "\n\n"
-                    yield "data: " + json.dumps({'success': True, 'session_id': session_id, 'type': 'status', 'text': f'🧩 正在执行技能 {sname}...'}) + "\n\n"
-                    # 注入原始请求与附件文本作为技能素材（模型 params 通常只给主题，缺实际内容）
-                    call_params = dict(call.get("params") or {})
-                    _material_parts = []
-                    if request.message:
-                        _material_parts.append("用户需求: " + request.message)
-                    if file_info:
-                        _material_parts.append("附件内容:\n" + "".join(file_info))
-                    if _material_parts and "_material" not in call_params:
-                        call_params["_material"] = "\n\n".join(_material_parts)
-                    # 后台线程执行技能 + 队列轮询：代理循环每步的执行情况实时推给前端
-                    import queue as _queue
-                    import threading as _threading
-                    progress_q = _queue.Queue()
-
-                    def _emit_progress(text):
-                        try:
-                            progress_q.put(str(text))
-                        except Exception:
-                            pass
-
-                    _holder = {}
-
-                    def _run_skill():
-                        try:
-                            _holder['res'] = skill_store.execute(user_id, sid, call_params, _emit_progress)
-                        except Exception as _e:
-                            _holder['res'] = {"success": False, "error": f"技能执行异常: {_e}"}
-
-                    _t = _threading.Thread(target=_run_skill, daemon=True)
-                    _t.start()
-
-                    def _sse(msg):
-                        return "data: " + json.dumps({'success': True, 'content': msg, 'session_id': session_id}) + "\n\n"
-                    while _t.is_alive():
-                        try:
-                            yield _sse(progress_q.get(timeout=0.5))
-                        except _queue.Empty:
-                            pass
-                    while not progress_q.empty():
-                        yield _sse(progress_q.get_nowait())
-                    res = _holder.get('res') or {"success": False, "error": "技能执行未返回结果"}
-                    if res.get("success"):
-                        _n_files = len(res.get("generated_files") or [])
-                        _done = f"📋 技能 {sname} 执行完成" + (f"，生成 {_n_files} 个产物文件" if _n_files else "") + "。\n\n"
-                        yield _sse(_done)
-                        skill_result_blocks.append(
-                            f"[技能 {idx}] {sname} (id={sid})\n参数: {json.dumps(call.get('params') or {}, ensure_ascii=False)[:500]}\n"
-                            f"结果:\n{str(res.get('result', ''))[:4000]}"
-                        )
-                    else:
-                        err = res.get("error") or "未知错误"
-                        yield _sse(f"❌ 技能 {sname} 执行失败: {err}\n\n")
-                        skill_result_blocks.append(f"[技能 {idx}] {sname} (id={sid})\n执行失败: {err}")
-                if skill_result_blocks:
-                    skill_summary = "\n\n".join(skill_result_blocks)
-                    # 把技能执行结果实时流式输出（此前仅入库，导致需刷新才可见），
-                    # 并做一次二次生成，让最终回答自然呈现且与入库内容一致。
-                    interpret_prompt = build_skill_interpret_prompt(request.message, skill_summary)
-                    interpret_messages = adapter.create_prompt(
-                        SKILL_INTERPRET_SYSTEM,
-                        interpret_prompt, []
-                    )
-                    skill_final = ""
-                    _skill_file_filter = _FileLinkFilter(user_id)
-                    for chunk in adapter.chat_stream(interpret_messages):
-                        if isinstance(chunk, dict):
-                            content = chunk.get("content", "")
-                        else:
-                            content = str(chunk)
-                        if content and not content.startswith("{\"__stats__\""):
-                            _safe = _skill_file_filter.feed(content)
-                            if _safe:
-                                skill_final += _safe
-                                yield "data: " + json.dumps({'success': True, 'content': _safe, 'session_id': session_id}) + "\n\n"
-                    _skill_tail = _skill_file_filter.flush()
-                    if _skill_tail:
-                        skill_final += _skill_tail
-                        yield "data: " + json.dumps({'success': True, 'content': _skill_tail, 'session_id': session_id}) + "\n\n"
-                    if skill_final.strip():
-                        full_response = skill_final.strip()
-                    else:
-                        # 二次生成无输出时，退化为直接展示原始结果（仍需推给前端）
-                        fallback = "\n\n" + skill_summary
-                        full_response = (full_response + fallback).strip()
-                        yield "data: " + json.dumps({'success': True, 'content': fallback, 'session_id': session_id}) + "\n\n"
 
             # 安全网：剥除任何残留标记（闭合块/未闭合片段），不进入最终答复与历史
             full_response = AGENT_CALL_PATTERN.sub("", full_response)

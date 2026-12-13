@@ -394,8 +394,24 @@ def _exec_update_plan(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     return ToolOutcome(True, output=f"计划已更新：共 {len(steps)} 步")
 
 
-# ---------- 风险判定 ----------
+def _exec_wenshu_query(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
+    """问数（个人信息查询）：业务拒绝（查他人/无身份/未配置）不算工具失败，
+    以成功观察原样回灌提示文案，避免触发连续失败禁用，模型按契约原样转述。"""
+    from lobster_mu import wenshu_service
+    try:
+        res = wenshu_service.wenshu_query(user_id, args)
+    except Exception as e:
+        return ToolOutcome(False, error=f"问数工具执行失败：{str(e)[:300]}")
+    if not res.get("ok"):
+        return ToolOutcome(True, output=str(res.get("error") or "查询失败"))
+    try:
+        text = json.dumps(res, ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = str(res)
+    return ToolOutcome(True, output=text[:8000])
 
+
+# ---------- 风险判定 ----------
 # MCP 工具名里的破坏性动词：命中即视为高风险（仍需用户确认）
 _MCP_HIGH_RISK_WORDS = {
     "delete", "remove", "drop", "truncate", "destroy", "update", "edit", "create",
@@ -412,6 +428,8 @@ def classify_mcp_tool_risk(tool_name: str) -> str:
 
 
 # ---------- 注册表 ----------
+
+from lobster_mu import wenshu_service as _wenshu_service
 
 TOOL_REGISTRY: Dict[str, ToolSpec] = {
     "run_python_script": ToolSpec(
@@ -488,15 +506,15 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
     ),
     "web_search": ToolSpec(
         name="web_search",
-        description="联网搜索获取最新信息，结果会附带来源 URL",
+        description="联网搜索兜底：仅当技能/MCP 工具无法完成或调用失败/无结果时，用于获取最新外部信息，结果会附带来源 URL",
         schema={"type": "object", "properties": {
             "query": {"type": "string", "description": "搜索关键词"},
         }, "required": ["query"]},
         executor=_exec_web_search,
         risk="low",
         legacy_marker="[WEB_SEARCH]",
-        when_to_use="需要最新/外部事实、新闻、价格、版本发布、文档链接，模型知识可能过时时",
-        when_not_to_use="纯计算、写作润色、常识问答、已有资料足以回答时",
+        when_to_use="没有适用的技能/MCP 工具、或它们已调用但失败/无结果，且确实需要最新外部事实、新闻、价格、版本发布、文档链接时",
+        when_not_to_use="有匹配的技能或 MCP 工具可完成任务时（必须优先调用它们）、纯计算、写作润色、常识问答、已有资料足以回答时",
         examples=[{"query": "Python 3.13 新特性"}],
     ),
     "update_plan": ToolSpec(
@@ -514,6 +532,23 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         when_not_to_use="单步即可完成的小任务",
         examples=[{"title": "竞品分析", "steps": ["搜索竞品资料", "整理对比表", "输出结论"],
                    "completed": []}],
+    ),
+    "wenshu_query": ToolSpec(
+        name="wenshu_query",
+        description=_wenshu_service.WENSHU_TOOL_GUIDE,
+        schema={"type": "object", "properties": {
+            "query": {"type": "string", "description": "用户原始问题，原样传入（必填）"},
+            "parsed": {"type": "string", "description": "语义拆解 JSON 字符串（可选，见工具规则）"},
+            "trace_id": {"type": "string", "description": "追踪 id（可选）"},
+        }, "required": ["query"]},
+        executor=_exec_wenshu_query,
+        risk="low",
+        when_to_use="用户询问自己的职级/年假/考勤/打卡/餐费/日志等个人数据时",
+        when_not_to_use="查他人或群体数据（工具会拒绝）、与个人数据无关的一般问题时",
+        examples=[{"query": "我上个月出勤天数是多少",
+                   "parsed": "{\"raw_query\": \"我上个月出勤天数是多少\", \"mentioned_people\": [],"
+                             " \"time_expr\": \"上个月\", \"metric\": \"出勤天数\","
+                             " \"group_hint\": false, \"self_reference\": true}"}],
     ),
 }
 

@@ -173,6 +173,29 @@ class ReActLoop:
         return text
 
     @staticmethod
+    def _safe_tool_arguments(raw: Any) -> str:
+        """把工具参数规整为合法 JSON 字符串。
+
+        模型偶尔会输出被截断/残缺的参数（如缺少结尾括号），若原样写入
+        assistant.tool_calls 历史，下一轮回灌会让上游直接 400
+        （Expecting ',' delimiter），整个任务中断。不合法时降级为 {}，
+        由执行侧参数校验把"缺参数"回灌给模型，让它重新生成。
+        """
+        if isinstance(raw, dict):
+            try:
+                return json.dumps(raw, ensure_ascii=False)
+            except Exception:
+                return "{}"
+        s = str(raw or "").strip()
+        if not s:
+            return "{}"
+        try:
+            json.loads(s)
+            return s
+        except Exception:
+            return "{}"
+
+    @staticmethod
     def _call_key(name: str, args: Dict[str, Any]) -> str:
         """工具调用签名：用于识别完全相同参数导致的重复动作。"""
         try:
@@ -387,7 +410,7 @@ class ReActLoop:
                         "type": "function",
                         "function": {
                             "name": tc.get("name", ""),
-                            "arguments": tc.get("arguments") or "{}",
+                            "arguments": self._safe_tool_arguments(tc.get("arguments")),
                         },
                     }
                     for tc in tool_calls

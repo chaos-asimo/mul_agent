@@ -15,6 +15,7 @@ DDL = [
         salt          TEXT    NOT NULL,
         role          TEXT    NOT NULL DEFAULT 'user',
         display_name  TEXT    DEFAULT '',
+        employee_no   TEXT    DEFAULT '',
         disabled      INTEGER NOT NULL DEFAULT 0,
         created_at    TEXT    NOT NULL,
         last_login_at TEXT,
@@ -394,6 +395,8 @@ _USER_MIGRATION_COLUMNS = [
     # 平台直登凭证（login/direct 写入；MCP 调用时按 user_id 读取，不依赖 cookie 跨请求传递）
     ("login_token", "TEXT DEFAULT ''"),
     ("login_token_at", "TEXT DEFAULT ''"),
+    # HR 工号：问数工具同名同姓消歧（仅管理员可编辑，用户不能自助修改以防冒用）
+    ("employee_no", "TEXT DEFAULT ''"),
 ]
 
 _KB_DOCS_MIGRATION_COLUMNS = [

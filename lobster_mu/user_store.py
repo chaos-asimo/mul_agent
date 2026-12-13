@@ -104,6 +104,19 @@ def get_by_id(user_id: int):
         conn.close()
 
 
+def count_display_name(display_name: str) -> int:
+    """同名（display_name）账号数：问数工具据此判断同名同姓冲突。"""
+    name = (display_name or "").strip()
+    if not name:
+        return 0
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT COUNT(*) AS c FROM users WHERE display_name = ?", (name,)).fetchone()
+        return int(row["c"] or 0)
+    finally:
+        conn.close()
+
+
 def is_disabled(user_id: int) -> bool:
     row = get_by_id(user_id)
     return row is None or bool(row["disabled"])
@@ -198,16 +211,17 @@ def get_login_token(user_id: int) -> str:
     return _decrypt_token(raw)
 
 
-def create_user(username: str, password: str, role: str = "user", display_name: str = ""):
+def create_user(username: str, password: str, role: str = "user", display_name: str = "",
+                employee_no: str = ""):
     if get_by_username(username):
         raise ValueError(f"用户名已存在: {username}")
     salt = new_salt()
     conn = get_conn()
     try:
         cur = conn.execute(
-            "INSERT INTO users (username, password_hash, salt, role, display_name, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (username, hash_password(password, salt), salt, role, display_name, _now()),
+            "INSERT INTO users (username, password_hash, salt, role, display_name, employee_no, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (username, hash_password(password, salt), salt, role, display_name, employee_no or "", _now()),
         )
         conn.commit()
         return cur.lastrowid
@@ -221,7 +235,7 @@ def list_users() -> list:
         # 只取前端展示所需列（排除 password_hash/salt/totp_secret 等敏感大字段），
         # 按 created_at 降序命中 idx_users_created 索引，避免全表 filesort
         rows = conn.execute(
-            "SELECT id, username, role, display_name, disabled, totp_enabled,"
+            "SELECT id, username, role, display_name, employee_no, disabled, totp_enabled,"
             " created_at, last_login_at, last_login_device FROM users ORDER BY created_at DESC"
         ).fetchall()
         return [_row_to_dict(r) for r in rows]
@@ -230,7 +244,7 @@ def list_users() -> list:
 
 
 def update_user(user_id: int, role: str = None, display_name: str = None,
-                disabled: bool = None, new_password: str = None) -> bool:
+                disabled: bool = None, new_password: str = None, employee_no: str = None) -> bool:
     """部分更新；返回是否有改动"""
     row = get_by_id(user_id)
     if not row:
@@ -241,6 +255,8 @@ def update_user(user_id: int, role: str = None, display_name: str = None,
             conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
         if display_name is not None:
             conn.execute("UPDATE users SET display_name = ? WHERE id = ?", (display_name, user_id))
+        if employee_no is not None:
+            conn.execute("UPDATE users SET employee_no = ? WHERE id = ?", (employee_no.strip(), user_id))
         if disabled is not None:
             conn.execute("UPDATE users SET disabled = ? WHERE id = ?", (1 if disabled else 0, user_id))
         if new_password:
