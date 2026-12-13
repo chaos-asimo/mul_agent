@@ -411,9 +411,34 @@ def _run_sql(base: str, sql_id: str, cookie: str, timeout: int) -> tuple[Any, st
         return None, "解析数据失败"
 
 
-def _deny(trace: str, reason: str, **fields: Any) -> dict:
+def _deny(trace: str, reason: str, staff_userid: str = "", args: dict | None = None,
+          final_query: str = "", error: str = DENY_OTHERS, **fields: Any) -> dict:
+    """统一拒绝出口：日志 + Agent 执行轨迹双写，记录命中的详细拒绝证据。
+
+    fields 里的键值（命中词、人名候选、最终问题等）会一并写入轨迹 content，
+    便于事后按 trace_id 复盘是哪条规则、命中了什么内容。
+    """
     _log("tool", "decision", trace, decision=reason, **fields)
-    return {"ok": False, "error": DENY_OTHERS, "trace_id": trace}
+    detail = " ".join(f"{k}={v}" for k, v in fields.items() if v not in (None, "", [], {}))
+    _trace_exec(staff_userid or "-", args or {}, "deny", trace,
+                f"reason={reason} {detail}".strip(), status="denied",
+                arguments=final_query)
+    return {"ok": False, "error": error, "trace_id": trace}
+
+
+def trace_no_staff_id(local_user_id: int, trace: str, query: str = "") -> None:
+    """入口边界拒绝（账号无平台身份）写入执行轨迹。
+
+    属于入口层审计，不参与问数内部逻辑；归属列用本地 id（本地轨迹表）。
+    """
+    try:
+        from lobster_mu.agent.trace_store import log_trace
+        log_trace(int(local_user_id), "", 0, "tool",
+                  tool_name="wenshu_query.deny",
+                  arguments=str(query or "")[:500],
+                  content=f"[{trace}] reason=no_staff_userid", status="denied")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _trace_exec(staff_userid: str, args: dict, stage: str, trace: str, content: str,
@@ -448,6 +473,7 @@ def wenshu_query(staff_userid: str, args: dict) -> dict:
     staff_userid = str(staff_userid or "").strip()
     if not staff_userid:
         _log("tool", "deny", trace, reason="no_staff_userid")
+        _trace_exec("-", args, "deny", trace, "reason=no_staff_userid", status="denied")
         return {"ok": False, "error": NO_STAFF_ID, "trace_id": trace}
     from_user_name, same_name_count = _identity_by_staff_userid(staff_userid)
     _log("tool", "call", trace, query=query, from_user_name=from_user_name or "(empty)",
@@ -457,14 +483,15 @@ def wenshu_query(staff_userid: str, args: dict) -> dict:
                 f" same_name={same_name_count}",
                 status="ok" if from_user_name else "fail")
     if not from_user_name:
-        _log("tool", "deny", trace, reason="no_identity")
-        return {"ok": False, "error": NO_IDENTITY, "trace_id": trace}
+        return _deny(trace, "no_identity", staff_userid, args,
+                     error=NO_IDENTITY, from_user_name="(empty)")
     if not query:
         return {"ok": False, "error": "缺少 query 参数", "trace_id": trace}
 
     base = _cfg("text2sql_base_url").rstrip("/")
     if not base:
-        return {"ok": False, "error": NO_CONFIG, "trace_id": trace}
+        return _deny(trace, "no_config", staff_userid, args,
+                     error=NO_CONFIG, from_user_name=from_user_name)
     cookie = _cfg("vanna_session_id")
     try:
         timeout = int(_cfg("timeout", "60") or 60)
@@ -475,21 +502,24 @@ def wenshu_query(staff_userid: str, args: dict) -> dict:
     # ---- 硬校验（确定性，不依赖 LLM）--------------------------------------
     group_hit = _detect_group_query(query)
     if group_hit:
-        return _deny(trace, "deny_group", group=group_hit, from_user_name=from_user_name)
+        return _deny(trace, "deny_group", staff_userid, args,
+                     group=group_hit, from_user_name=from_user_name)
     latin_hit = _detect_latin_name(query)
     if latin_hit:
-        return _deny(trace, "deny_latin_name", token=latin_hit, from_user_name=from_user_name)
+        return _deny(trace, "deny_latin_name", staff_userid, args,
+                     token=latin_hit, from_user_name=from_user_name)
 
     # 本地词表始终执行；模型线索只能追加候选（模型漏报不会放行）
     model_candidates, model_group = _parse_model_hints(args.get("parsed"), from_user_name, trace)
     if model_group:
-        return _deny(trace, "deny_group_model", from_user_name=from_user_name)
+        return _deny(trace, "deny_group_model", staff_userid, args, from_user_name=from_user_name)
     local_candidates = _extract_name_candidates(query, from_user_name)
     candidates = list(dict.fromkeys(local_candidates + model_candidates))
     others = [n for n in candidates if n != from_user_name]
     _log("tool", "name_check", trace, local=local_candidates, model=model_candidates, others=others)
     if others:
-        return _deny(trace, "deny_other", names=others, from_user_name=from_user_name)
+        return _deny(trace, "deny_other", staff_userid, args,
+                     names=others, from_user_name=from_user_name)
 
     # ---- 时间规范化（LLM 仅用于此；失败不影响安全）----------------------
     now_dt = datetime.now(timezone(timedelta(hours=8)))
@@ -500,13 +530,16 @@ def wenshu_query(staff_userid: str, args: dict) -> dict:
     # 终检：无条件对最终问题重跑全部确定性检查，堵规范化输出被改写的二阶注入
     post_group = _detect_group_query(final_query)
     if post_group:
-        return _deny(trace, "deny_group_post_llm", group=post_group)
+        return _deny(trace, "deny_group_post_llm", staff_userid, args,
+                     group=post_group, final_query=final_query)
     post_latin = _detect_latin_name(final_query)
     if post_latin:
-        return _deny(trace, "deny_latin_post_llm", token=post_latin)
+        return _deny(trace, "deny_latin_post_llm", staff_userid, args,
+                     token=post_latin, final_query=final_query)
     post_others = [n for n in _extract_name_candidates(final_query, from_user_name) if n != from_user_name]
     if post_others:
-        return _deny(trace, "deny_other_post_llm", names=post_others)
+        return _deny(trace, "deny_other_post_llm", staff_userid, args,
+                     names=post_others, final_query=final_query)
     _log("tool", "decision", trace, decision="allow", query=final_query, from_user_name=from_user_name)
 
     t0 = time.monotonic()
@@ -587,5 +620,6 @@ def register_native_tools(native_tool) -> None:
             args = args or {}
             trace = str(args.get("trace_id") or "").strip() or uuid4().hex[:8]
             _log("tool", "deny", trace, reason="no_staff_userid")
+            trace_no_staff_id(user_id, trace, str(args.get("query") or ""))
             return {"ok": False, "error": NO_STAFF_ID, "trace_id": trace}
         return wenshu_query(staff_userid, args)

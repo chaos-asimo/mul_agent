@@ -405,6 +405,9 @@ def _exec_wenshu_query(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     try:
         staff_userid = wenshu_service.staff_userid_of(user_id)
         if not staff_userid:
+            trace = str((args or {}).get("trace_id") or "").strip()
+            wenshu_service.trace_no_staff_id(user_id, trace or "-",
+                                              str((args or {}).get("query") or ""))
             return ToolOutcome(True, output=wenshu_service.NO_STAFF_ID)
         res = wenshu_service.wenshu_query(staff_userid, args)
     except Exception as e:
