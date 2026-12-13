@@ -403,13 +403,13 @@ def _exec_wenshu_query(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     """
     from lobster_mu import wenshu_service
     try:
-        staff_userid = wenshu_service.staff_userid_of(user_id)
-        if not staff_userid:
+        dx_03_id = wenshu_service.dx_03_id_of(user_id)
+        if not dx_03_id:
             trace = str((args or {}).get("trace_id") or "").strip()
             wenshu_service.trace_no_staff_id(user_id, trace or "-",
                                               str((args or {}).get("query") or ""))
-            return ToolOutcome(True, output=wenshu_service.NO_STAFF_ID)
-        res = wenshu_service.wenshu_query(staff_userid, args)
+            return ToolOutcome(True, output=wenshu_service.NO_DX_03_ID)
+        res = wenshu_service.wenshu_query(dx_03_id, args)
     except Exception as e:
         return ToolOutcome(False, error=f"问数工具执行失败：{str(e)[:300]}")
     if not res.get("ok"):

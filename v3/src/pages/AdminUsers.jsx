@@ -848,9 +848,9 @@ function AdminUsers() {
                       ) : (
                         <div className="flex items-center gap-2">
                           <span>{u.display_name || '-'}</span>
-                          {u.platform_userid && (
-                            <span className="text-xs t-text-faint" title="平台员工唯一ID（登录时自动同步，用于同名消歧）">
-                              UID {u.platform_userid}
+                          {u.dx_03_id && (
+                            <span className="text-xs t-text-faint" title="员工唯一标识 dx_03_id（登录时自动同步，用于同名消歧）">
+                              dx_03_id {u.dx_03_id}
                             </span>
                           )}
                           <span

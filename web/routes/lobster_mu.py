@@ -441,7 +441,7 @@ def _origin_allowed(origin: str, allowed: List[str]) -> bool:
 
 def _verify_platform_token(token: str, username: str) -> "tuple[bool, str, str]":
     """调用平台 token 校验接口，确认 token 对应用户(grbh)与登录 username 一致（本人操作）。
-    返回 (ok, 失败原因, 平台员工唯一 userid)。userid 供问数同名消歧使用。
+    返回 (ok, 失败原因, 员工唯一标识 dx_03_id) —— 即平台返回的 userid，供问数同名消歧。
     同步阻塞，调用方须用 asyncio.to_thread 包装。"""
     import requests as _requests
     try:
@@ -529,7 +529,7 @@ async def mu_login_direct(request: Request, body: MuDirectLoginRequest):
         tools.log_operation(0, "login_direct_no_token",
                             f"{username} 直登缺少平台登录凭证", success=False, ip=ip)
         raise HTTPException(status_code=403, detail="缺少平台登录凭证 login_token")
-    ok, why, platform_userid = await asyncio.to_thread(_verify_platform_token, token, username)
+    ok, why, dx_03_id = await asyncio.to_thread(_verify_platform_token, token, username)
     if not ok:
         login_limiter.record_failure(ip, username)
         # 校验失败时清理该账户此前持久化的失效凭证，避免 MCP 继续使用旧 token
@@ -557,9 +557,9 @@ async def mu_login_direct(request: Request, body: MuDirectLoginRequest):
         if not (row["display_name"] or "").strip():
             user_store.update_user(row["id"], display_name=display_name)
 
-    # 同步平台员工唯一 userid（来自 getUserInfoViaToken），供问数同名消歧
-    if platform_userid:
-        user_store.set_platform_userid(row["id"], platform_userid)
+    # 同步员工唯一标识 dx_03_id（来自 getUserInfoViaToken），供问数同名消歧
+    if dx_03_id:
+        user_store.set_dx_03_id(row["id"], dx_03_id)
 
     if row["disabled"]:
         tools.log_operation(0, "login_failed", f"已禁用用户 {username} 尝试登录", success=False,

@@ -104,15 +104,15 @@ def get_by_id(user_id: int):
         conn.close()
 
 
-def get_by_platform_userid(platform_userid: str):
-    """按平台（HR）员工唯一 userid 查账号：问数工具只认该标识，不接收本地自增 id。"""
-    value = str(platform_userid or "").strip()
+def get_by_dx_03_id(dx_03_id: str):
+    """按员工唯一标识 dx_03_id 查账号：问数等与平台交互时只认该标识。"""
+    value = str(dx_03_id or "").strip()
     if not value:
         return None
     conn = get_conn()
     try:
         return conn.execute(
-            "SELECT * FROM users WHERE platform_userid = ? ORDER BY id LIMIT 1", (value,)
+            "SELECT * FROM users WHERE dx_03_id = ? ORDER BY id LIMIT 1", (value,)
         ).fetchone()
     finally:
         conn.close()
@@ -190,15 +190,15 @@ def _decrypt_token(stored: str) -> str:
         return ""
 
 
-def set_platform_userid(user_id: int, platform_userid: str) -> None:
-    """记录平台（HR）员工唯一 userid（登录时由 getUserInfoViaToken 同步）。
+def set_dx_03_id(user_id: int, dx_03_id: str) -> None:
+    """记录员工唯一标识 dx_03_id（登录时由 getUserInfoViaToken 同步）。
     该值只由服务端写入，不接受前端修改，防止冒用他人身份做问数消歧。"""
-    value = str(platform_userid or "").strip()
+    value = str(dx_03_id or "").strip()
     if not value:
         return
     conn = get_conn()
     try:
-        conn.execute("UPDATE users SET platform_userid = ? WHERE id = ?", (value, user_id))
+        conn.execute("UPDATE users SET dx_03_id = ? WHERE id = ?", (value, user_id))
         conn.commit()
     finally:
         conn.close()
@@ -262,7 +262,7 @@ def list_users() -> list:
         # 只取前端展示所需列（排除 password_hash/salt/totp_secret 等敏感大字段），
         # 按 created_at 降序命中 idx_users_created 索引，避免全表 filesort
         rows = conn.execute(
-            "SELECT id, username, role, display_name, platform_userid, disabled, totp_enabled,"
+            "SELECT id, username, role, display_name, dx_03_id, disabled, totp_enabled,"
             " created_at, last_login_at, last_login_device FROM users ORDER BY created_at DESC"
         ).fetchall()
         return [_row_to_dict(r) for r in rows]

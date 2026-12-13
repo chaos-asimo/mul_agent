@@ -35,7 +35,7 @@ LOG_PREFIX = "[WENSHU]"
 DENY_OTHERS = "不允许查询他人信息"
 NO_IDENTITY = "未获取到您的登录信息，请联系技术支持"
 NO_CONFIG = "问数工具未配置 text2sql 服务地址，请联系管理员"
-NO_STAFF_ID = "未获取到您的员工唯一ID（userid），请通过统一门户重新登录后再查询"
+NO_DX_03_ID = "未获取到您的员工唯一标识（dx_03_id），请通过统一门户重新登录后再查询"
 
 # 问数技能行为契约（SKILL.md 移植版，MCP 工具描述与 ReAct 工具共用）。
 # 已去掉 octop 专有内容（网关身份提示、_from_user_name 参数、$OCTOP_HOME 日志路径）。
@@ -188,15 +188,15 @@ def _cfg(key: str, default: str = "") -> str:
     return str(val).strip() if val is not None else default
 
 
-def _identity_by_staff_userid(staff_userid: str) -> tuple[str, int]:
-    """按平台员工唯一 userid 反查姓名与同名账号数。
+def _identity_by_dx_03_id(dx_03_id: str) -> tuple[str, int]:
+    """按员工唯一标识 dx_03_id 反查姓名与同名账号数。
 
-    问数工具只接收 getUserInfoViaToken 返回的 userid（对应下游 dx_03_id），
-    不接收本地自增 user_id；本地 id 仅在 MCP 入口做一次映射转换。
+    与平台交互的员工身份一律用 dx_03_id 表示（即下游员工表唯一键 /
+    getUserInfoViaToken 的 userid），不接收本地自增 user_id。
     """
     try:
         from lobster_mu import user_store
-        row = user_store.get_by_platform_userid(staff_userid)
+        row = user_store.get_by_dx_03_id(dx_03_id)
         if not row:
             return "", 0
         name = str(row["display_name"] or row["username"] or "").strip()
@@ -207,8 +207,8 @@ def _identity_by_staff_userid(staff_userid: str) -> tuple[str, int]:
         return "", 0
 
 
-def staff_userid_of(local_user_id: int) -> str:
-    """MCP 入口边界：把鉴权得到的本地 user_id 换成平台员工唯一 userid。
+def dx_03_id_of(local_user_id: int) -> str:
+    """MCP 入口边界：把鉴权得到的本地 user_id 换成员工唯一标识 dx_03_id。
 
     这是唯一接触本地 id 的位置；转换结果为空表示账号未经统一门户登录、无平台身份，
     问数应直接拒绝，绝不回退使用本地 id。
@@ -216,7 +216,7 @@ def staff_userid_of(local_user_id: int) -> str:
     try:
         from lobster_mu import user_store
         row = user_store.get_by_id(int(local_user_id))
-        return str(row["platform_userid"] or "").strip() if row else ""
+        return str(row["dx_03_id"] or "").strip() if row else ""
     except Exception:  # noqa: BLE001
         return ""
 
@@ -371,16 +371,16 @@ def _strip_self_pronoun(query: str) -> str:
     return re.sub(r"(?<!帮)(?<!咱)(?<!我)我(?!们)", "", text)
 
 
-def _insert_name(query: str, name: str, staff_userid: str = "") -> str:
+def _insert_name(query: str, name: str, dx_03_id: str = "") -> str:
     """确保最终问题里带真实姓名；自指词一律清理，避免「姓名+我」导致下游误判。
 
-    同名同姓冲突时传 staff_userid，主体改写为「员工ID为xxx的姓名」，让下游按员工
+    同名同姓冲突时传 dx_03_id，主体改写为「员工ID为xxx的姓名」，让下游按员工
     唯一键（dx_03_id）精确过滤，避免同名两人数据合并返回。
     """
     cleaned = _strip_self_pronoun(query)
-    subject = f"员工ID为{staff_userid}的{name}" if staff_userid else name
+    subject = f"员工ID为{dx_03_id}的{name}" if dx_03_id else name
     if name in cleaned:
-        return cleaned.replace(name, subject, 1) if staff_userid else cleaned
+        return cleaned.replace(name, subject, 1) if dx_03_id else cleaned
     m = re.match(r"^\s*(帮我查一下|帮我查询一下|查询一下|查一下|查询下|查下|帮我查|帮我查询|查询|查查|查|看)", cleaned)
     if m:
         return f"{m.group(1)}{subject}{cleaned[m.end():]}".strip()
@@ -417,7 +417,7 @@ def _run_sql(base: str, sql_id: str, cookie: str, timeout: int) -> tuple[Any, st
         return None, "解析数据失败"
 
 
-def _deny(trace: str, reason: str, staff_userid: str = "", args: dict | None = None,
+def _deny(trace: str, reason: str, dx_03_id: str = "", args: dict | None = None,
           final_query: str = "", error: str = DENY_OTHERS, **fields: Any) -> dict:
     """统一拒绝出口：日志 + Agent 执行轨迹双写，记录命中的详细拒绝证据。
 
@@ -426,7 +426,7 @@ def _deny(trace: str, reason: str, staff_userid: str = "", args: dict | None = N
     """
     _log("tool", "decision", trace, decision=reason, **fields)
     detail = " ".join(f"{k}={v}" for k, v in fields.items() if v not in (None, "", [], {}))
-    _trace_exec(staff_userid or "-", args or {}, "deny", trace,
+    _trace_exec(dx_03_id or "-", args or {}, "deny", trace,
                 f"reason={reason} {detail}".strip(), status="denied",
                 arguments=final_query)
     return {"ok": False, "error": error, "trace_id": trace}
@@ -442,12 +442,12 @@ def trace_no_staff_id(local_user_id: int, trace: str, query: str = "") -> None:
         log_trace(int(local_user_id), "", 0, "tool",
                   tool_name="wenshu_query.deny",
                   arguments=str(query or "")[:500],
-                  content=f"[{trace}] reason=no_staff_userid", status="denied")
+                  content=f"[{trace}] reason=no_dx_03_id", status="denied")
     except Exception:  # noqa: BLE001
         pass
 
 
-def _trace_exec(staff_userid: str, args: dict, stage: str, trace: str, content: str,
+def _trace_exec(dx_03_id: str, args: dict, stage: str, trace: str, content: str,
                 status: str = "ok", duration_ms: int = 0, arguments: str = "") -> None:
     """把问数关键阶段（身份解析/生成SQL/执行SQL）写入执行轨迹表 mu_agent_traces。
 
@@ -457,7 +457,7 @@ def _trace_exec(staff_userid: str, args: dict, stage: str, trace: str, content: 
     """
     try:
         from lobster_mu.agent.trace_store import log_trace
-        owner: Any = int(staff_userid) if str(staff_userid).isdigit() else str(staff_userid)
+        owner: Any = int(dx_03_id) if str(dx_03_id).isdigit() else str(dx_03_id)
         log_trace(owner, str(args.get("session_id") or ""), 0, "tool",
                   tool_name=f"wenshu_query.{stage}",
                   arguments=(arguments or str(args.get("query") or ""))[:500],
@@ -467,7 +467,7 @@ def _trace_exec(staff_userid: str, args: dict, stage: str, trace: str, content: 
         pass
 
 
-def wenshu_query(staff_userid: str, args: dict) -> dict:
+def wenshu_query(dx_03_id: str, args: dict) -> dict:
     """查询本人个人信息；任何他人姓名一律拒绝，且不调用 SQL 接口。
 
     第一参数是平台员工唯一 userid（getUserInfoViaToken 返回值，对应下游 dx_03_id），
@@ -476,27 +476,27 @@ def wenshu_query(staff_userid: str, args: dict) -> dict:
     args = args or {}
     query = str(args.get("query") or "").strip()
     trace = str(args.get("trace_id") or "").strip() or uuid4().hex[:8]
-    staff_userid = str(staff_userid or "").strip()
-    if not staff_userid:
-        _log("tool", "deny", trace, reason="no_staff_userid")
-        _trace_exec("-", args, "deny", trace, "reason=no_staff_userid", status="denied")
-        return {"ok": False, "error": NO_STAFF_ID, "trace_id": trace}
-    from_user_name, same_name_count = _identity_by_staff_userid(staff_userid)
+    dx_03_id = str(dx_03_id or "").strip()
+    if not dx_03_id:
+        _log("tool", "deny", trace, reason="no_dx_03_id")
+        _trace_exec("-", args, "deny", trace, "reason=no_dx_03_id", status="denied")
+        return {"ok": False, "error": NO_DX_03_ID, "trace_id": trace}
+    from_user_name, same_name_count = _identity_by_dx_03_id(dx_03_id)
     _log("tool", "call", trace, query=query, from_user_name=from_user_name or "(empty)",
-         staff_userid=staff_userid, same_name=same_name_count)
-    _trace_exec(staff_userid, args, "identity", trace,
-                f"staff_userid={staff_userid} from_user_name={from_user_name or '(empty)'}"
+         dx_03_id=dx_03_id, same_name=same_name_count)
+    _trace_exec(dx_03_id, args, "identity", trace,
+                f"dx_03_id={dx_03_id} from_user_name={from_user_name or '(empty)'}"
                 f" same_name={same_name_count}",
                 status="ok" if from_user_name else "fail")
     if not from_user_name:
-        return _deny(trace, "no_identity", staff_userid, args,
+        return _deny(trace, "no_identity", dx_03_id, args,
                      error=NO_IDENTITY, from_user_name="(empty)")
     if not query:
         return {"ok": False, "error": "缺少 query 参数", "trace_id": trace}
 
     base = _cfg("text2sql_base_url").rstrip("/")
     if not base:
-        return _deny(trace, "no_config", staff_userid, args,
+        return _deny(trace, "no_config", dx_03_id, args,
                      error=NO_CONFIG, from_user_name=from_user_name)
     cookie = _cfg("vanna_session_id")
     try:
@@ -508,49 +508,49 @@ def wenshu_query(staff_userid: str, args: dict) -> dict:
     # ---- 硬校验（确定性，不依赖 LLM）--------------------------------------
     group_hit = _detect_group_query(query)
     if group_hit:
-        return _deny(trace, "deny_group", staff_userid, args,
+        return _deny(trace, "deny_group", dx_03_id, args,
                      group=group_hit, from_user_name=from_user_name)
     latin_hit = _detect_latin_name(query)
     if latin_hit:
-        return _deny(trace, "deny_latin_name", staff_userid, args,
+        return _deny(trace, "deny_latin_name", dx_03_id, args,
                      token=latin_hit, from_user_name=from_user_name)
 
     # 本地词表始终执行；模型线索只能追加候选（模型漏报不会放行）
     model_candidates, model_group = _parse_model_hints(args.get("parsed"), from_user_name, trace)
     if model_group:
-        return _deny(trace, "deny_group_model", staff_userid, args, from_user_name=from_user_name)
+        return _deny(trace, "deny_group_model", dx_03_id, args, from_user_name=from_user_name)
     local_candidates = _extract_name_candidates(query, from_user_name)
     candidates = list(dict.fromkeys(local_candidates + model_candidates))
     others = [n for n in candidates if n != from_user_name]
     _log("tool", "name_check", trace, local=local_candidates, model=model_candidates, others=others)
     if others:
-        return _deny(trace, "deny_other", staff_userid, args,
+        return _deny(trace, "deny_other", dx_03_id, args,
                      names=others, from_user_name=from_user_name)
 
     # ---- 时间规范化（LLM 仅用于此；失败不影响安全）----------------------
     now_dt = datetime.now(timezone(timedelta(hours=8)))
     normalized = _normalize_time(query, now_dt, model_spec, trace)
     disambiguate = same_name_count > 1
-    final_query = _insert_name(normalized, from_user_name, staff_userid if disambiguate else "")
+    final_query = _insert_name(normalized, from_user_name, dx_03_id if disambiguate else "")
 
     # 终检：无条件对最终问题重跑全部确定性检查，堵规范化输出被改写的二阶注入
     post_group = _detect_group_query(final_query)
     if post_group:
-        return _deny(trace, "deny_group_post_llm", staff_userid, args,
+        return _deny(trace, "deny_group_post_llm", dx_03_id, args,
                      group=post_group, final_query=final_query)
     post_latin = _detect_latin_name(final_query)
     if post_latin:
-        return _deny(trace, "deny_latin_post_llm", staff_userid, args,
+        return _deny(trace, "deny_latin_post_llm", dx_03_id, args,
                      token=post_latin, final_query=final_query)
     post_others = [n for n in _extract_name_candidates(final_query, from_user_name) if n != from_user_name]
     if post_others:
-        return _deny(trace, "deny_other_post_llm", staff_userid, args,
+        return _deny(trace, "deny_other_post_llm", dx_03_id, args,
                      names=post_others, final_query=final_query)
     _log("tool", "decision", trace, decision="allow", query=final_query, from_user_name=from_user_name)
 
     t0 = time.monotonic()
     sql_id, err = _generate_sql(base, final_query, cookie, timeout)
-    _trace_exec(staff_userid, args, "generate_sql", trace,
+    _trace_exec(dx_03_id, args, "generate_sql", trace,
                 f"sql_id={sql_id or '-'} error={err or '-'}",
                 status="fail" if err else "ok",
                 duration_ms=int((time.monotonic() - t0) * 1000),
@@ -561,7 +561,7 @@ def wenshu_query(staff_userid: str, args: dict) -> dict:
     t0 = time.monotonic()
     data, err = _run_sql(base, sql_id, cookie, timeout)
     if err:
-        _trace_exec(staff_userid, args, "run_sql", trace,
+        _trace_exec(dx_03_id, args, "run_sql", trace,
                     f"sql_id={sql_id} error={err}", status="fail",
                     duration_ms=int((time.monotonic() - t0) * 1000))
         _log("tool", "run_sql", trace, ok=False, error=err)
@@ -572,7 +572,7 @@ def wenshu_query(staff_userid: str, args: dict) -> dict:
         preview = json.dumps(data, ensure_ascii=False)[:1500]
     except (TypeError, ValueError):
         preview = str(data)[:1500]
-    _trace_exec(staff_userid, args, "run_sql", trace,
+    _trace_exec(dx_03_id, args, "run_sql", trace,
                 f"sql_id={sql_id} rows={rows} data={preview}",
                 duration_ms=int((time.monotonic() - t0) * 1000))
     _log("tool", "done", trace, ok=True, rows=rows)
@@ -621,11 +621,11 @@ def register_native_tools(native_tool) -> None:
     )
     def _wenshu_query(user_id: int, args: dict):
         # 边界映射：本地自增 user_id 只在这里出现一次，问数内部只认平台员工 userid
-        staff_userid = staff_userid_of(user_id)
-        if not staff_userid:
+        dx_03_id = dx_03_id_of(user_id)
+        if not dx_03_id:
             args = args or {}
             trace = str(args.get("trace_id") or "").strip() or uuid4().hex[:8]
-            _log("tool", "deny", trace, reason="no_staff_userid")
+            _log("tool", "deny", trace, reason="no_dx_03_id")
             trace_no_staff_id(user_id, trace, str(args.get("query") or ""))
-            return {"ok": False, "error": NO_STAFF_ID, "trace_id": trace}
-        return wenshu_query(staff_userid, args)
+            return {"ok": False, "error": NO_DX_03_ID, "trace_id": trace}
+        return wenshu_query(dx_03_id, args)

@@ -15,7 +15,7 @@ DDL = [
         salt          TEXT    NOT NULL,
         role          TEXT    NOT NULL DEFAULT 'user',
         display_name  TEXT    DEFAULT '',
-        platform_userid TEXT   DEFAULT '',
+        dx_03_id      TEXT    DEFAULT '',
         disabled      INTEGER NOT NULL DEFAULT 0,
         created_at    TEXT    NOT NULL,
         last_login_at TEXT,
@@ -395,9 +395,9 @@ _USER_MIGRATION_COLUMNS = [
     # 平台直登凭证（login/direct 写入；MCP 调用时按 user_id 读取，不依赖 cookie 跨请求传递）
     ("login_token", "TEXT DEFAULT ''"),
     ("login_token_at", "TEXT DEFAULT ''"),
-    # 平台（HR）userid：getUserInfoViaToken 返回的员工唯一标识，登录时自动写入。
-    # 问数同名消歧以此为准（对应下游员工表唯一键），不允许手工编辑，避免冒用。
-    ("platform_userid", "TEXT DEFAULT ''"),
+    # 平台员工唯一标识：即下游员工表唯一键 dx_03_id（getUserInfoViaToken 的 userid）。
+    # 与平台/下游交互时一律用它表示员工身份，登录时自动写入，不允许手工编辑。
+    ("dx_03_id", "TEXT DEFAULT ''"),
 ]
 
 _KB_DOCS_MIGRATION_COLUMNS = [
@@ -504,6 +504,11 @@ def init_db():
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coldef}")
         # 记忆 created_at 回填：旧库用 timestamp 兜底，保证 TTL 与容量清理可用
         conn.execute("UPDATE mu_memories SET created_at = timestamp WHERE created_at IS NULL")
+        # 历史列名 platform_userid 的数据搬迁到 dx_03_id（列名统一为下游唯一键语义）
+        user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "platform_userid" in user_cols:
+            conn.execute("UPDATE users SET dx_03_id = platform_userid"
+                         " WHERE (dx_03_id IS NULL OR dx_03_id = '') AND platform_userid <> ''")
         # 迁移补列后才能创建的索引（依赖 created_at / is_public 等新列）
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mu_mem_created ON mu_memories(type, created_at)")
         # 侦察取证：按来源 IP / 未知路径快速聚合（依赖 _API_LOG_MIGRATION_COLUMNS 补列）
