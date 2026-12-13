@@ -104,6 +104,20 @@ def get_by_id(user_id: int):
         conn.close()
 
 
+def get_by_platform_userid(platform_userid: str):
+    """按平台（HR）员工唯一 userid 查账号：问数工具只认该标识，不接收本地自增 id。"""
+    value = str(platform_userid or "").strip()
+    if not value:
+        return None
+    conn = get_conn()
+    try:
+        return conn.execute(
+            "SELECT * FROM users WHERE platform_userid = ? ORDER BY id LIMIT 1", (value,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+
 def count_display_name(display_name: str) -> int:
     """同名（display_name）账号数：问数工具据此判断同名同姓冲突。"""
     name = (display_name or "").strip()

@@ -153,7 +153,8 @@ def _register_misc_native_tools():
 _register_native_tools()
 _register_misc_native_tools()
 
-# 问数工具（wenshu-toolkit 移植版）：身份按 Bearer token 对应的 user_id 服务端解析
+# 问数工具（wenshu-toolkit 移植版）：入口把本地 user_id 映射为平台员工唯一 userid 后
+# 传入问数，问数内部不使用本地自增 id（身份以 getUserInfoViaToken 的 userid 为准）
 from lobster_mu import wenshu_service as _wenshu_service
 _wenshu_service.register_native_tools(native_tool)
 

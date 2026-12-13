@@ -35,7 +35,7 @@ LOG_PREFIX = "[WENSHU]"
 DENY_OTHERS = "不允许查询他人信息"
 NO_IDENTITY = "未获取到您的登录信息，请联系技术支持"
 NO_CONFIG = "问数工具未配置 text2sql 服务地址，请联系管理员"
-SAME_NAME_NO_EMPNO = "检测到与您同名的员工账号，但未获取到您的员工唯一ID，为避免串查他人数据，请重新登录后再查询或联系管理员"
+NO_STAFF_ID = "未获取到您的员工唯一ID（userid），请通过统一门户重新登录后再查询"
 
 # 问数技能行为契约（SKILL.md 移植版，MCP 工具描述与 ReAct 工具共用）。
 # 已去掉 octop 专有内容（网关身份提示、_from_user_name 参数、$OCTOP_HOME 日志路径）。
@@ -182,25 +182,37 @@ def _cfg(key: str, default: str = "") -> str:
     return str(val).strip() if val is not None else default
 
 
-def _real_identity(user_id: int) -> tuple[str, str, int]:
-    """服务端身份解析：返回 (真实姓名, 平台员工 userid, 同名账号数)。
+def _identity_by_staff_userid(staff_userid: str) -> tuple[str, int]:
+    """按平台员工唯一 userid 反查姓名与同名账号数。
 
-    员工唯一标识取 users.platform_userid —— 登录时由 getUserInfoViaToken 返回的
-    userid 同步写入，对应下游员工表唯一键（dx_03_id），不是 username/工号列。
-    同名账号数 >1 且拿不到 userid 时，调用方必须 fail-closed，避免同名合并串数据。
+    问数工具只接收 getUserInfoViaToken 返回的 userid（对应下游 dx_03_id），
+    不接收本地自增 user_id；本地 id 仅在 MCP 入口做一次映射转换。
     """
     try:
         from lobster_mu import user_store
-        row = user_store.get_by_id(int(user_id))
+        row = user_store.get_by_platform_userid(staff_userid)
         if not row:
-            return "", "", 0
+            return "", 0
         name = str(row["display_name"] or row["username"] or "").strip()
-        hr_userid = str(row["platform_userid"] or "").strip()
         same_name = user_store.count_display_name(name) if name else 0
-        return name, hr_userid, same_name
+        return name, same_name
     except Exception as exc:  # noqa: BLE001
         _log("tool", "identity_source", "-", source="user_store_error", reason=type(exc).__name__)
-        return "", "", 0
+        return "", 0
+
+
+def staff_userid_of(local_user_id: int) -> str:
+    """MCP 入口边界：把鉴权得到的本地 user_id 换成平台员工唯一 userid。
+
+    这是唯一接触本地 id 的位置；转换结果为空表示账号未经统一门户登录、无平台身份，
+    问数应直接拒绝，绝不回退使用本地 id。
+    """
+    try:
+        from lobster_mu import user_store
+        row = user_store.get_by_id(int(local_user_id))
+        return str(row["platform_userid"] or "").strip() if row else ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _http_json(url: str, *, method: str = "GET", data: bytes | None = None,
@@ -353,16 +365,16 @@ def _strip_self_pronoun(query: str) -> str:
     return re.sub(r"(?<!帮)(?<!咱)(?<!我)我(?!们)", "", text)
 
 
-def _insert_name(query: str, name: str, hr_userid: str = "") -> str:
+def _insert_name(query: str, name: str, staff_userid: str = "") -> str:
     """确保最终问题里带真实姓名；自指词一律清理，避免「姓名+我」导致下游误判。
 
-    同名同姓冲突时传 hr_userid，主体改写为「员工ID为xxx的姓名」，让下游按员工
+    同名同姓冲突时传 staff_userid，主体改写为「员工ID为xxx的姓名」，让下游按员工
     唯一键（dx_03_id）精确过滤，避免同名两人数据合并返回。
     """
     cleaned = _strip_self_pronoun(query)
-    subject = f"员工ID为{hr_userid}的{name}" if hr_userid else name
+    subject = f"员工ID为{staff_userid}的{name}" if staff_userid else name
     if name in cleaned:
-        return cleaned.replace(name, subject, 1) if hr_userid else cleaned
+        return cleaned.replace(name, subject, 1) if staff_userid else cleaned
     m = re.match(r"^\s*(帮我查一下|帮我查询一下|查询一下|查一下|查询下|查下|帮我查|帮我查询|查询|查查|查|看)", cleaned)
     if m:
         return f"{m.group(1)}{subject}{cleaned[m.end():]}".strip()
@@ -404,16 +416,18 @@ def _deny(trace: str, reason: str, **fields: Any) -> dict:
     return {"ok": False, "error": DENY_OTHERS, "trace_id": trace}
 
 
-def _trace_exec(user_id: int, args: dict, stage: str, trace: str, content: str,
+def _trace_exec(staff_userid: str, args: dict, stage: str, trace: str, content: str,
                 status: str = "ok", duration_ms: int = 0, arguments: str = "") -> None:
     """把问数关键阶段（身份解析/生成SQL/执行SQL）写入执行轨迹表 mu_agent_traces。
 
     tool_name 形如 wenshu_query.identity，content 前缀带 wenshu trace_id，
     便于与 [WENSHU] 日志互相印证；写库失败绝不影响主查询流程。
+    轨迹归属列写平台员工 userid（而非本地自增 user_id）。
     """
     try:
         from lobster_mu.agent.trace_store import log_trace
-        log_trace(user_id, str(args.get("session_id") or ""), 0, "tool",
+        owner: Any = int(staff_userid) if str(staff_userid).isdigit() else str(staff_userid)
+        log_trace(owner, str(args.get("session_id") or ""), 0, "tool",
                   tool_name=f"wenshu_query.{stage}",
                   arguments=(arguments or str(args.get("query") or ""))[:500],
                   content=f"[{trace}] {content}"[:2000], status=status,
@@ -422,26 +436,29 @@ def _trace_exec(user_id: int, args: dict, stage: str, trace: str, content: str,
         pass
 
 
-def wenshu_query(user_id: int, args: dict) -> dict:
-    """查询本人个人信息；任何他人姓名一律拒绝，且不调用 SQL 接口。"""
+def wenshu_query(staff_userid: str, args: dict) -> dict:
+    """查询本人个人信息；任何他人姓名一律拒绝，且不调用 SQL 接口。
+
+    第一参数是平台员工唯一 userid（getUserInfoViaToken 返回值，对应下游 dx_03_id），
+    不是本地自增 user_id。本地 id 只在 MCP 入口映射一次，问数内部不再接触。
+    """
     args = args or {}
     query = str(args.get("query") or "").strip()
     trace = str(args.get("trace_id") or "").strip() or uuid4().hex[:8]
-    from_user_name, hr_userid, same_name_count = _real_identity(user_id)
+    staff_userid = str(staff_userid or "").strip()
+    if not staff_userid:
+        _log("tool", "deny", trace, reason="no_staff_userid")
+        return {"ok": False, "error": NO_STAFF_ID, "trace_id": trace}
+    from_user_name, same_name_count = _identity_by_staff_userid(staff_userid)
     _log("tool", "call", trace, query=query, from_user_name=from_user_name or "(empty)",
-         same_name=same_name_count)
-    _trace_exec(user_id, args, "identity", trace,
-                f"user_id={user_id} from_user_name={from_user_name or '(empty)'}"
-                f" platform_userid={hr_userid or '-'} same_name={same_name_count}",
+         staff_userid=staff_userid, same_name=same_name_count)
+    _trace_exec(staff_userid, args, "identity", trace,
+                f"staff_userid={staff_userid} from_user_name={from_user_name or '(empty)'}"
+                f" same_name={same_name_count}",
                 status="ok" if from_user_name else "fail")
     if not from_user_name:
         _log("tool", "deny", trace, reason="no_identity")
         return {"ok": False, "error": NO_IDENTITY, "trace_id": trace}
-    # 同名同姓冲突：有平台 userid 则按员工唯一ID消歧，拿不到则 fail-closed，
-    # 绝不合并返回两人数据。
-    if same_name_count > 1 and not hr_userid:
-        _log("tool", "deny", trace, reason="same_name_no_userid", same_name=same_name_count)
-        return {"ok": False, "error": SAME_NAME_NO_EMPNO, "trace_id": trace}
     if not query:
         return {"ok": False, "error": "缺少 query 参数", "trace_id": trace}
 
@@ -477,8 +494,8 @@ def wenshu_query(user_id: int, args: dict) -> dict:
     # ---- 时间规范化（LLM 仅用于此；失败不影响安全）----------------------
     now_dt = datetime.now(timezone(timedelta(hours=8)))
     normalized = _normalize_time(query, now_dt, model_spec, trace)
-    disambiguate = same_name_count > 1 and bool(hr_userid)
-    final_query = _insert_name(normalized, from_user_name, hr_userid if disambiguate else "")
+    disambiguate = same_name_count > 1
+    final_query = _insert_name(normalized, from_user_name, staff_userid if disambiguate else "")
 
     # 终检：无条件对最终问题重跑全部确定性检查，堵规范化输出被改写的二阶注入
     post_group = _detect_group_query(final_query)
@@ -494,7 +511,7 @@ def wenshu_query(user_id: int, args: dict) -> dict:
 
     t0 = time.monotonic()
     sql_id, err = _generate_sql(base, final_query, cookie, timeout)
-    _trace_exec(user_id, args, "generate_sql", trace,
+    _trace_exec(staff_userid, args, "generate_sql", trace,
                 f"sql_id={sql_id or '-'} error={err or '-'}",
                 status="fail" if err else "ok",
                 duration_ms=int((time.monotonic() - t0) * 1000),
@@ -505,7 +522,7 @@ def wenshu_query(user_id: int, args: dict) -> dict:
     t0 = time.monotonic()
     data, err = _run_sql(base, sql_id, cookie, timeout)
     if err:
-        _trace_exec(user_id, args, "run_sql", trace,
+        _trace_exec(staff_userid, args, "run_sql", trace,
                     f"sql_id={sql_id} error={err}", status="fail",
                     duration_ms=int((time.monotonic() - t0) * 1000))
         _log("tool", "run_sql", trace, ok=False, error=err)
@@ -516,7 +533,7 @@ def wenshu_query(user_id: int, args: dict) -> dict:
         preview = json.dumps(data, ensure_ascii=False)[:1500]
     except (TypeError, ValueError):
         preview = str(data)[:1500]
-    _trace_exec(user_id, args, "run_sql", trace,
+    _trace_exec(staff_userid, args, "run_sql", trace,
                 f"sql_id={sql_id} rows={rows} data={preview}",
                 duration_ms=int((time.monotonic() - t0) * 1000))
     _log("tool", "done", trace, ok=True, rows=rows)
@@ -564,4 +581,11 @@ def register_native_tools(native_tool) -> None:
         },
     )
     def _wenshu_query(user_id: int, args: dict):
-        return wenshu_query(user_id, args)
+        # 边界映射：本地自增 user_id 只在这里出现一次，问数内部只认平台员工 userid
+        staff_userid = staff_userid_of(user_id)
+        if not staff_userid:
+            args = args or {}
+            trace = str(args.get("trace_id") or "").strip() or uuid4().hex[:8]
+            _log("tool", "deny", trace, reason="no_staff_userid")
+            return {"ok": False, "error": NO_STAFF_ID, "trace_id": trace}
+        return wenshu_query(staff_userid, args)

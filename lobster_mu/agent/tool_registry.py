@@ -396,10 +396,17 @@ def _exec_update_plan(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
 
 def _exec_wenshu_query(user_id: int, args: Dict[str, Any]) -> ToolOutcome:
     """问数（个人信息查询）：业务拒绝（查他人/无身份/未配置）不算工具失败，
-    以成功观察原样回灌提示文案，避免触发连续失败禁用，模型按契约原样转述。"""
+    以成功观察原样回灌提示文案，避免触发连续失败禁用，模型按契约原样转述。
+
+    边界映射：本地自增 user_id 只在这里出现一次，问数内部只认平台员工 userid
+    （getUserInfoViaToken 返回值），没有平台身份则直接拒绝，绝不回退本地 id。
+    """
     from lobster_mu import wenshu_service
     try:
-        res = wenshu_service.wenshu_query(user_id, args)
+        staff_userid = wenshu_service.staff_userid_of(user_id)
+        if not staff_userid:
+            return ToolOutcome(True, output=wenshu_service.NO_STAFF_ID)
+        res = wenshu_service.wenshu_query(staff_userid, args)
     except Exception as e:
         return ToolOutcome(False, error=f"问数工具执行失败：{str(e)[:300]}")
     if not res.get("ok"):
