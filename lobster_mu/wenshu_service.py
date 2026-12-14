@@ -32,7 +32,7 @@ from uuid import uuid4
 logger = logging.getLogger("wenshu.tool")
 LOG_PREFIX = "[WENSHU]"
 
-DENY_OTHERS = "不允许查询他人信息"
+DENY_OTHERS = "仅支持查询本人数据（不允许查询他人信息）"
 NO_IDENTITY = "未获取到您的登录信息，请联系技术支持"
 NO_CONFIG = "问数工具未配置 text2sql 服务地址，请联系管理员"
 NO_DX_03_ID = "未获取到您的员工唯一标识（dx_03_id），请通过统一门户重新登录后再查询"
@@ -44,7 +44,7 @@ WENSHU_TOOL_GUIDE = (
     "出勤工时、打卡记录、考勤、餐费余额/充值/消费、工作日志、缺卡/补卡次数等个人数据。\n"
     "使用规则：\n"
     "1) 问题属于上述范围时必须调用本工具，禁止自己编造查询结果；也不要自行拒答——"
-    "是否允许由工具裁决。工具返回「不允许查询他人信息」「未获取到您的登录信息，请联系技术支持」"
+    "是否允许由工具裁决。工具返回「仅支持查询本人数据」「未获取到您的登录信息，请联系技术支持」"
     "或同名员工消歧提示时，只原样转述该句，禁止追加分析、原因推测或再次调用。\n"
     "2) query 原样传入用户问题，不得改写；只调用一次。\n"
     "3) parsed（可选）传语义拆解 JSON 字符串：{\"raw_query\": 原话, "
@@ -61,7 +61,9 @@ WENSHU_TOOL_GUIDE = (
 )
 
 # ---------------------------------------------------------------------------
-# 本地确定性人名识别：挖掉已知非人名片段，残留连续汉字即人名候选（fail-closed）
+# 本地确定性人名识别：只认「姓氏开头的 2~3 字 + 明确姓名句式」。
+# 本词表作为负例词表使用：落在这里的业务词/动词/角色词永远不会被当成人名，
+# 因此词表不需要穷举（漏收录的词也不再产生误判）。
 # ---------------------------------------------------------------------------
 _KNOWN_NON_NAME_TERMS = [
     # 查询动词 / 请求话术
@@ -135,8 +137,6 @@ _KNOWN_NON_NAME_TERMS = [
     "还有多少钱", "有多少钱", "多少钱", "几块钱", "多少块", "多少元",
 ]
 
-_SELF_PLACEHOLDER = "§SELF§"
-
 _GROUP_QUERY_WORDS = (
     "所有人", "全部人", "全体员工", "全部员工", "所有员工", "每个员工", "每位员工",
     "员工们", "所有同事", "全部同事", "其他同事", "其它同事", "别的同事", "其他人",
@@ -145,11 +145,7 @@ _GROUP_QUERY_WORDS = (
     "领导", "团队成员", "全体成员", "各位同事", "师傅", "老板", "主管", "经理",
 )
 
-_IGNORABLE_SINGLE = set("实共约整等少好量地得着过而则但并也很太更最总计均值本上率一二三四五六七八九十两几初至截份")
-
-# 单字残留仅在属于常见姓氏时才当作人名（如「查李的考勤」里的「李」）。
-# 否则统计词被挖词后的残留单字（笔数→数、总额→额、各月→各）会被误判成他人姓名，
-# 而「数/额/各/频」根本不是姓氏，没有拦截价值。
+# 常见姓氏：人名候选必须以此开头（即使业务词漏收录，也不会被误当人名）。
 _COMMON_SURNAMES = set(
     "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘蒋蔡余杜"
     "叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱侯江尹薛闫段雷龙史"
@@ -257,24 +253,132 @@ def _detect_latin_name(query: str) -> str:
     return ""
 
 
+# 高置信他人姓名句式（A 方案）：只认「姓氏开头的 2~3 字 + 明确姓名语境」。
+# 旧实现「挖掉业务词后残留汉字即人名」依赖词表穷举，任何未收录的业务词/动词
+# （发起、项目、笔数…）都会被当成人名误拒，词表永远补不完。改为只认明确句式后，
+# 业务词不再产生候选，误拒从根上消失；漏判由 D 方案的 dx_03_id 强制主体兜底。
+_NAME_BIZ_TAIL = (
+    "打卡记录|打卡情况|打卡|考勤记录|考勤信息|考勤|年假|调休|工时|出勤|餐费|余额|充值|"
+    "消费|工资|薪资|奖金|报销|请假|加班|项目|任务|员工信息|职级|日志|记录|信息|数据|"
+    "明细|情况|统计|汇总|列表|报告"
+)
+_NAME_VERBS = (
+    "帮我查询一下|帮我查一下|查询一下|查一下|查询下|查下|查询|查查|查|看一下|看下|看看|"
+    "统计一下|统计|列出|显示|展示"
+)
+_OTHER_NAME_RES = (
+    # 「查一下李四的考勤」「统计王亚雯的项目」
+    re.compile(rf"(?P<name>[\u4e00-\u9fa5]{{2,3}})的(?:{_NAME_BIZ_TAIL})"),
+    # 「查一下李四」「看下张三本月打卡」
+    re.compile(rf"(?:{_NAME_VERBS})(?P<name>[\u4e00-\u9fa5]{{2,3}})"
+               rf"(?=的|$|[\s，,。；;、!?！？]|\d|(?:本月|上月|下月|今年|去年|明年|本周|上周|"
+               rf"这周|今天|昨天|明天|当月|当期|最近|截至))"),
+    # 「王亚雯本月打卡多少天」：姓名 + 时间词 + 业务词（没有查询动词、也没有「的」）
+    re.compile(rf"(?P<name>[\u4e00-\u9fa5]{{2,3}})(?=(?:本月|上月|下月|今年|去年|明年|本周|上周|"
+               rf"这周|今天|昨天|明天|当月|最近)(?:{_NAME_BIZ_TAIL}))"),
+)
+_NON_NAME_TERM_SET = set(_KNOWN_NON_NAME_TERMS)
+
+# 人名里几乎不会出现的虚词/方位/量词字：用于压制「余下」「这个」这类被句式误抓的词。
+_NON_NAME_CHARS = set("下上些个们的地得着过吗呢吧啊呀么怎哪这那还又再只没不都很太更最里外前后中间")
+
+
+def _looks_like_name(token: str) -> bool:
+    """高置信人名：2~3 个汉字、首字是常见姓氏、不含虚词、不是已收录的业务/动词词。"""
+    text = re.sub(r"[^\u4e00-\u9fa5]", "", str(token or ""))
+    if not 2 <= len(text) <= 3 or text[0] not in _COMMON_SURNAMES or text in _NON_NAME_TERM_SET:
+        return False
+    if any(ch in _NON_NAME_CHARS for ch in text):
+        return False
+    return not any(len(term) >= 2 and term != text and term in text
+                   for term in _KNOWN_NON_NAME_TERMS)
+
+
 def _extract_name_candidates(query: str, self_name: str) -> list[str]:
-    """本地确定性提取人名候选：归一化→本人占位→挖词→残留汉字候选。"""
+    """本地确定性人名候选：只从高置信句式里取「姓氏开头」的名字。
+
+    句式一「姓名的 + 业务词」（李四的考勤）；句式二「查询动词 + 姓名 + 边界」。
+    业务词、统计词、动作动词不再产生候选，不再依赖词表穷举。
+    先挖掉本人姓名：数字被归一化去掉后「罗俊11月」会粘成「罗俊月」，不挖会误判成他人。
+    """
     text = re.sub(r"[^\u4e00-\u9fa5]", "", str(query or ""))
-    if self_name:
-        self_norm = re.sub(r"[^\u4e00-\u9fa5]", "", self_name)
-        if self_norm:
-            text = text.replace(self_norm, _SELF_PLACEHOLDER)
-    for term in sorted(_KNOWN_NON_NAME_TERMS, key=len, reverse=True):
-        if term:
-            text = text.replace(term, " ")
+    self_norm = re.sub(r"[^\u4e00-\u9fa5]", "", str(self_name or ""))
+    if self_norm:
+        text = text.replace(self_norm, " ")
     found: list[str] = []
-    for chunk in re.findall(r"[\u4e00-\u9fa5]+", text):
-        if len(chunk) >= 2:
-            found.append(chunk)
-        elif len(chunk) == 1 and chunk not in _IGNORABLE_SINGLE and chunk in _COMMON_SURNAMES:
-            found.append(chunk)
-    found = [n for n in found if n != _SELF_PLACEHOLDER.replace("§", "")]
+    for pattern in _OTHER_NAME_RES:
+        for match in pattern.finditer(text):
+            name = match.group("name")
+            if _looks_like_name(name):
+                found.append(name)
     return list(dict.fromkeys(found))
+
+
+_PERSON_KEY_RE = re.compile(r"[^0-9a-z\u4e00-\u9fa5]")
+_SELF_MASK = "█"
+
+
+def _person_key(text: str) -> str:
+    """姓名比对归一化：去掉间隔号「·」、空格与标点，保留汉字/数字/字母并转小写。
+
+    少数民族姓名常见「帕提古丽·艾海提」「买买提·艾力」，去间隔号后才能整串比对。
+    """
+    return _PERSON_KEY_RE.sub("", str(text or "").lower())
+
+
+def _hit_outside(text: str, masked: str, needle: str) -> bool:
+    """needle 是否在 text 中出现过，且至少有一处不是被本人姓名覆盖的片段。
+
+    解决嵌套姓名方向相反的两种情况：本人「罗俊易」问到自己是自己（不能被
+    「罗俊」误判成他人），本人「罗俊」问到「罗俊易」（必须判成他人）。
+    """
+    start = 0
+    while True:
+        idx = text.find(needle, start)
+        if idx < 0:
+            return False
+        if any(ch != _SELF_MASK for ch in masked[idx:idx + len(needle)]):
+            return True
+        start = idx + 1
+
+
+def _registered_name_hits(query: str, self_name: str) -> list[str]:
+    """已登记真实姓名整串命中即视为他人：不依赖汉姓表，也不限 2~3 字。
+
+    路径依据是用户表 display_name，因此少数民族姓名（无姓氏、4 字以上、带间隔号）
+    与复姓长名都能覆盖，而对本人问句零误伤：必须整串出现，且至少含 2 个汉字
+    （纯字母/含单个汉字的测试账号名不参与，英文人名另有拼音规则拦截）。
+    """
+    query_key = _person_key(query)
+    if not query_key:
+        return []
+    self_key = _person_key(self_name)
+    masked = query_key.replace(self_key, _SELF_MASK * len(self_key)) if self_key else query_key
+    try:
+        from lobster_mu.db import get_conn
+        conn = get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT display_name FROM users WHERE display_name IS NOT NULL"
+                " AND display_name != ''"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - 命中失败只是少一层补充校验
+        return []
+    hits: list[str] = []
+    for row in rows:
+        name = str(row[0] or "").strip()
+        key = _person_key(name)
+        if len(key) < 2 or key == self_key or name in hits:
+            continue
+        if len(re.findall(r"[\u4e00-\u9fa5]", key)) < 2:
+            continue
+        if key in _NON_NAME_TERM_SET:
+            continue
+        if _hit_outside(query_key, masked, key):
+            hits.append(name)
+    return hits
 
 
 def _parse_model_hints(parsed: Any, self_name: str, trace: str) -> tuple[list[str], bool]:
@@ -317,11 +421,13 @@ def _parse_model_hints(parsed: Any, self_name: str, trace: str) -> tuple[list[st
             candidates.extend(extracted)
             continue
         # 归一化后为空：仅当原文就是本人姓名时保留候选（本人姓名会被占位挖掉，
-        # 不能因此漏判）；业务词/时间词也应被视为“没有人名”，否则「项目」这类
-        # 字段词会被模型误报成人名并触发误拒。
+        # 不能因此漏判）；模型直接给出的「像人名的 2~3 字」也接受，业务词/时间词
+        # 则必须丢弃，否则「项目」这类字段词会被误报成人名并触发误拒。
         plain = re.sub(r"[^\u4e00-\u9fa5]", "", text)
         self_plain = re.sub(r"[^\u4e00-\u9fa5]", "", self_name or "")
         if plain and self_plain and plain == self_plain:
+            candidates.append(plain)
+        elif _looks_like_name(plain):
             candidates.append(plain)
     candidates = list(dict.fromkeys(n for n in candidates if n))
 
@@ -372,15 +478,16 @@ def _strip_self_pronoun(query: str) -> str:
 
 
 def _insert_name(query: str, name: str, dx_03_id: str = "") -> str:
-    """确保最终问题里带真实姓名；自指词一律清理，避免「姓名+我」导致下游误判。
+    """确保最终问题主体固定为「员工ID为{dx_03_id}的姓名」。
 
-    同名同姓冲突时传 dx_03_id，主体改写为「员工ID为xxx的姓名」，让下游按员工
-    唯一键（dx_03_id）精确过滤，避免同名两人数据合并返回。
+    D 方案兜底：只要带上 dx_03_id，下游 text2sql 生成的 SQL 就会按员工唯一键过滤，
+    即使本地人名识别漏判（把他人问句当成本人问句），也不会串到他人数据。
+    自指词一律清理，避免「姓名+我」导致下游误判。
     """
     cleaned = _strip_self_pronoun(query)
     subject = f"员工ID为{dx_03_id}的{name}" if dx_03_id else name
     if name in cleaned:
-        return cleaned.replace(name, subject, 1) if dx_03_id else cleaned
+        return cleaned.replace(name, subject, 1)
     m = re.match(r"^\s*(帮我查一下|帮我查询一下|查询一下|查一下|查询下|查下|帮我查|帮我查询|查询|查查|查|看)", cleaned)
     if m:
         return f"{m.group(1)}{subject}{cleaned[m.end():]}".strip()
@@ -515,14 +622,16 @@ def wenshu_query(dx_03_id: str, args: dict) -> dict:
         return _deny(trace, "deny_latin_name", dx_03_id, args,
                      token=latin_hit, from_user_name=from_user_name)
 
-    # 本地词表始终执行；模型线索只能追加候选（模型漏报不会放行）
+    # 本地句式校验始终执行；模型线索只能追加候选（模型漏报不会放行）
     model_candidates, model_group = _parse_model_hints(args.get("parsed"), from_user_name, trace)
     if model_group:
         return _deny(trace, "deny_group_model", dx_03_id, args, from_user_name=from_user_name)
     local_candidates = _extract_name_candidates(query, from_user_name)
-    candidates = list(dict.fromkeys(local_candidates + model_candidates))
+    registry_candidates = _registered_name_hits(query, from_user_name)
+    candidates = list(dict.fromkeys(local_candidates + registry_candidates + model_candidates))
     others = [n for n in candidates if n != from_user_name]
-    _log("tool", "name_check", trace, local=local_candidates, model=model_candidates, others=others)
+    _log("tool", "name_check", trace, local=local_candidates, registry=registry_candidates,
+         model=model_candidates, others=others)
     if others:
         return _deny(trace, "deny_other", dx_03_id, args,
                      names=others, from_user_name=from_user_name)
@@ -530,8 +639,8 @@ def wenshu_query(dx_03_id: str, args: dict) -> dict:
     # ---- 时间规范化（LLM 仅用于此；失败不影响安全）----------------------
     now_dt = datetime.now(timezone(timedelta(hours=8)))
     normalized = _normalize_time(query, now_dt, model_spec, trace)
-    disambiguate = same_name_count > 1
-    final_query = _insert_name(normalized, from_user_name, dx_03_id if disambiguate else "")
+    # D 方案：主体无条件带 dx_03_id，下游 SQL 必然按员工唯一键过滤
+    final_query = _insert_name(normalized, from_user_name, dx_03_id)
 
     # 终检：无条件对最终问题重跑全部确定性检查，堵规范化输出被改写的二阶注入
     post_group = _detect_group_query(final_query)
@@ -542,7 +651,9 @@ def wenshu_query(dx_03_id: str, args: dict) -> dict:
     if post_latin:
         return _deny(trace, "deny_latin_post_llm", dx_03_id, args,
                      token=post_latin, final_query=final_query)
-    post_others = [n for n in _extract_name_candidates(final_query, from_user_name) if n != from_user_name]
+    post_candidates = _extract_name_candidates(final_query, from_user_name) + \
+        _registered_name_hits(final_query, from_user_name)
+    post_others = [n for n in dict.fromkeys(post_candidates) if n != from_user_name]
     if post_others:
         return _deny(trace, "deny_other_post_llm", dx_03_id, args,
                      names=post_others, final_query=final_query)
