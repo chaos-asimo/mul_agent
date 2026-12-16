@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   Shield, ShieldCheck, Plus, Trash2, MessageSquare, Star,
@@ -7,7 +7,7 @@ import {
   Server, Activity, Loader2,
 } from 'lucide-react'
 import { useAuthStore } from '../stores/authStore'
-import { apiGet, apiPost, apiDelete, apiUpload, uploadFileForPending } from '../api/client'
+import { apiGet, apiPost, apiDelete, apiUpload, uploadFileForPending, API_BASE } from '../api/client'
 import ChatPane from '../components/ChatPane'
 import FilesTab from '../components/FilesTab'
 import ScriptsTab from '../components/ScriptsTab'
@@ -71,6 +71,12 @@ function Workbench() {
 
   // 正在执行任务的会话 id 集合（由 ChatPane 上报，任务结束自动消失）
   const [runningSids, setRunningSids] = useState([])
+  // 本地正在流式输出的会话 id（ref 版：供异步回调读取最新值，避免闭包拿到旧列表）
+  const runningSidsRef = useRef([])
+  const handleStreamsChange = useCallback((sids) => {
+    runningSidsRef.current = sids || []
+    setRunningSids(sids || [])
+  }, [])
 
   // 待发送文件（文件 Tab 与聊天输入框共用）
   const [pendingFiles, setPendingFiles] = useState([])
@@ -122,23 +128,45 @@ function Workbench() {
     loadSessions()
   }, [loadSessions])
 
-  // 有会话在后台执行（服务端标注 running）时轮询列表：刷新页面后执行态不丢失，任务结束标识自动消失
-  const anyServerRunning = sessions.some((s) => s.running)
+  // SSE 订阅 running 状态变更：替代 3s 轮询。连接建立即收一次全量快照（刷新/重连初始同步），
+  // 之后 mark_session_running/done 实时推送单条变更；长断网漏掉的事件由 onopen 同步加载兜底。
+  const sseRef = useRef(null)
   useEffect(() => {
-    if (!anyServerRunning) return
-    const t = setInterval(() => { loadSessions() }, 3000)
-    return () => clearInterval(t)
-  }, [anyServerRunning, loadSessions])
+    const es = new EventSource(`${API_BASE}/sse/status`, { withCredentials: true })
+
+    es.onmessage = (e) => {
+      try {
+        const evt = JSON.parse(e.data)
+        if (evt.type === 'snapshot') {
+          // 快照：整体对齐 running 标记（重连后可能漏事件，以服务端当前状态为准）
+          const ids = new Set(evt.running_session_ids || [])
+          setSessions((prev) => prev.map((s) => ({ ...s, running: ids.has(String(s.id)) })))
+        } else if (evt.type === 'running') {
+          setSessions((prev) => prev.map((s) => (String(s.id) === evt.session_id ? { ...s, running: evt.running } : s)))
+        }
+      } catch { /* 忽略坏帧 */ }
+    }
+    // 重连成功（含首连与断网恢复）：同步加载一次列表，兜底断开期间漏掉的事件
+    es.onopen = () => { loadSessions() }
+    es.onerror = () => { /* EventSource 自动重连，无需处理 */ }
+
+    return () => { es.close() }
+  }, [loadSessions])
 
   const startNewSession = () => {
     setCurrentSessionId(null)
     setMessages([])
   }
 
-  const loadSessionMessages = async (sessionId) => {
+  const loadSessionMessages = async (sessionId, force = false) => {
     try {
       const result = await apiGet(`/chat/session/${sessionId}`)
       if (result.success && result.session) {
+        // 该会话有正在进行的本地流式任务时，不能用历史消息覆盖实时内容：
+        // 两者交错写入会让同一轮输出被画成两个气泡（刷新后才恢复正常）。
+        // —— 但 selectSession 主动切会话时（force=true）绕开守卫，
+        //    防止 ChatPane resume 探测短暂污染 runningSids 时被误拦。
+        if (!force && runningSidsRef.current.includes(sessionId)) return
         const raw = result.session.messages || []
         // 历史消息：助手时间戳是生成结束时间，减去上一条用户消息（提问）时间戳得到耗时，
         // 保证刷新后底部“耗时”仍在
@@ -165,7 +193,7 @@ function Workbench() {
     if (sessionId === currentSessionId) return
     setCurrentSessionId(sessionId)
     setMessages([])
-    await loadSessionMessages(sessionId)
+    await loadSessionMessages(sessionId, true) // 主动切会话必须拉历史，force=true 绕开守卫
   }
 
   // 首次挂载时恢复上次打开的会话（从管理页返回不新建会话）
@@ -418,7 +446,7 @@ function Workbench() {
             setMessages={setMessages}
             onSessionCreated={handleSessionCreated}
             onRefreshSessions={loadSessions}
-            onStreamsChange={setRunningSids}
+            onStreamsChange={handleStreamsChange}
             pendingFiles={pendingFiles}
             onAddFiles={addPendingFiles}
             onRemoveFile={removePendingFile}

@@ -1,18 +1,17 @@
 import { useMemo, useRef, useEffect } from 'react'
 import { marked } from 'marked'
-import { highlightPythonCode, escapeHtml } from '../utils/highlight'
+import { highlightCode, escapeHtml } from '../utils/highlight'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
 
 marked.setOptions({ gfm: true, breaks: true })
 
-// 自定义代码块渲染：Python（含未指定语言）代码块做关键字高亮，与 v1 能力一致
+// 自定义代码块渲染：按围栏标注的语言做语法高亮
 const renderer = new marked.Renderer()
 renderer.code = ({ text, lang }) => {
   const language = (lang || '').toLowerCase()
-  const isPy = !language || language === 'python' || language === 'py'
-  const inner = isPy ? highlightPythonCode(text) : escapeHtml(text)
-  const cls = isPy ? 'python-highlight' : ''
+  const inner = language ? highlightCode(text, language) : escapeHtml(text)
+  const cls = language ? `lang-${language}` : ''
   return `<pre><code${cls ? ` class="${cls}"` : ''}>${inner}</code></pre>`
 }
 // marked GFM 的删除线会把单个 ~text~ 也解析为 <del>，但标准 GFM 只认 ~~text~~。

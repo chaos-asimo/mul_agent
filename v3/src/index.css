@@ -419,7 +419,7 @@ body {
 .code-block-toggle {
   position: absolute;
   bottom: 0.4rem;
-  right: 0.6rem;
+  left: 0.6rem;
   z-index: 5;
   padding: 0.2rem 0.6rem;
   font-size: 0.7rem;
@@ -455,8 +455,7 @@ body {
   line-height: 1.6;
   color: var(--md-code-text, #d4d4d4);
   margin: 0;
-  white-space: pre;
-  word-wrap: normal;
+  /* white-space 交给外层 pre/container 控制（Markdown 默认 pre，ChatPane 允许 pre-wrap 长行换行） */
 }
 .python-keyword-control { color: #c586c0; font-weight: bold; }
 .python-keyword-def { color: #569cd6; font-weight: bold; }
@@ -488,6 +487,23 @@ body {
 .code-string { color: #ce9178; }
 .code-number { color: #b5cea8; }
 .code-tag { color: #569cd6; }
+/* 通用多语言新增高亮类（highlightCode 输出） */
+.code-keyword { color: #c586c0; font-weight: bold; }
+.code-builtin { color: #4ec9b0; }
+.code-function { color: #dcdcaa; }
+.code-bool { color: #569cd6; font-weight: bold; }
+.code-regex { color: #d16969; }
+/* 让 lang-* 代码块默认走 markdown-body pre 的字体/间距；
+   显式指定 font-family，避免 inline code 样式串过来 */
+.markdown-body code[class*="lang-"] {
+  font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+  line-height: 1.6;
+  color: var(--md-code-text, #d4d4d4);
+  white-space: pre;
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+}
 
 /* ===== 文件查看器 ===== */
 .file-viewer-text {

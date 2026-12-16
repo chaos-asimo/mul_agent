@@ -8,8 +8,6 @@ import logging as _logging_sec
 
 from fastapi import Request, HTTPException, Depends
 
-from lobster_mu import user_store
-
 PBKDF2_ITERATIONS = 200000
 _sec_log = _logging_sec.getLogger("lobster_mu")
 
@@ -33,6 +31,9 @@ def get_mu_user(request: Request) -> dict:
     u = request.session.get("mu_user")
     if not u:
         raise HTTPException(status_code=401, detail="未登录")
+    # 延迟导入：security 与 user_store 相互引用（user_store 需要 hash_password），
+    # 模块级导入会形成循环导致 ImportError，放函数内则首次请求时加载完毕。
+    from lobster_mu import user_store
     _t0 = _time_sec.perf_counter()
     disabled = user_store.is_disabled(u["id"])
     _dt = (_time_sec.perf_counter() - _t0) * 1000

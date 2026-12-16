@@ -727,22 +727,42 @@ async def admin_disable_user_totp(user_id: int, request: Request, admin: dict = 
 
 @router.get("/admin/users/{user_id}/sessions")
 async def admin_list_user_sessions(user_id: int, admin: dict = Depends(require_admin)):
-    """管理员查看指定用户的聊天会话列表"""
+    """管理员查看指定用户的聊天会话列表（含已软删除的会话，每条带 is_deleted 标记）"""
     ensure_db()
     row = user_store.get_by_id(user_id)
     if not row:
         raise HTTPException(status_code=404, detail="用户不存在")
-    return {"success": True, "sessions": session_store.list_sessions(user_id), "username": row["username"]}
+    return {"success": True, "sessions": session_store.list_sessions(user_id, include_deleted=True),
+            "username": row["username"]}
 
 
 @router.get("/admin/users/{user_id}/sessions/{session_id}/messages")
 async def admin_get_session_messages(user_id: int, session_id: str, admin: dict = Depends(require_admin)):
-    """管理员查看指定用户的指定会话消息"""
+    """管理员查看指定用户的指定会话消息（含已软删除的会话）"""
     ensure_db()
-    msgs = session_store.get_messages(user_id, session_id)
+    msgs = session_store.get_messages(user_id, session_id, include_deleted=True)
     if msgs is None:
         return {"success": False, "error": "会话不存在"}
     return {"success": True, "session": {"id": session_id, "messages": msgs}}
+
+
+@router.post("/admin/users/{user_id}/sessions/{session_id}/restore")
+async def admin_restore_session(user_id: int, session_id: str, admin: dict = Depends(require_admin)):
+    """管理员恢复已软删除的会话"""
+    ensure_db()
+    ok = session_store.restore_session(user_id, session_id)
+    return {"success": ok, "message": "会话已恢复" if ok else "会话不存在或未被删除"}
+
+
+@router.delete("/admin/users/{user_id}/sessions/{session_id}/purge")
+async def admin_purge_session(user_id: int, session_id: str, admin: dict = Depends(require_admin)):
+    """管理员彻底删除会话（物理删除，不可恢复）"""
+    ensure_db()
+    ok = session_store.purge_session(user_id, session_id)
+    if ok:
+        tools.log_operation(admin["id"], "admin:purge_session",
+                            f"彻底删除用户#{user_id}会话 {session_id}")
+    return {"success": ok, "message": "会话已彻底删除" if ok else "会话不存在"}
 
 
 # ============ 管理员日志管理 ============
@@ -1298,12 +1318,120 @@ async def mu_chat_sessions(user: dict = Depends(get_mu_user)):
     return {"success": True, "sessions": sessions}
 
 
+@router.get("/sse/status")
+async def mu_sse_status(request: Request, user: dict = Depends(get_mu_user)):
+    """SSE 状态订阅：被动推送 running 变更，替代前端轮询 /chat/sessions。
+
+    连接建立时先推送一帧当前全量 running 快照（刷新/重连后的初始同步），
+    之后每次 mark_session_running/done 实时推送单条变更。断开自动清理订阅，
+    长断网漏掉的事件由前端 onopen 同步加载兜底。
+    """
+    import queue as _queue
+    from fastapi.responses import StreamingResponse
+    from lobster_mu.chat_service import (
+        subscribe_status_events, unsubscribe_status_events,
+        get_running_session_ids, _SSE_KEEPALIVE_SEC,
+    )
+
+    uid = user["id"]
+
+    async def _gen():
+        q = subscribe_status_events(uid)
+        try:
+            # 1. 初始快照：当前所有 running 会话（前端据此立即对齐状态，不等下一次变更）
+            running_ids = get_running_session_ids()
+            init = {"type": "snapshot", "running_session_ids": sorted(running_ids)}
+            yield f"data: {_json.dumps(init, ensure_ascii=False)}\n\n"
+            # 2. 持续推送变更事件 + 心跳
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    frame = await asyncio.to_thread(q.get, timeout=_SSE_KEEPALIVE_SEC)
+                    yield frame
+                except _queue.Empty:
+                    yield ": keepalive\n\n"   # SSE 注释帧，仅保活不计入消息
+        except asyncio.CancelledError:
+            pass
+        finally:
+            unsubscribe_status_events(uid, q)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",   # 禁止 nginx 等代理缓冲，保证实时推送
+        },
+    )
+
+
 @router.get("/chat/session/{session_id}")
 async def mu_chat_session_detail(session_id: str, user: dict = Depends(get_mu_user)):
     msgs = session_store.get_messages(user["id"], session_id)
     if msgs is None:
         return {"success": False, "error": "会话不存在"}
     return {"success": True, "session": {"id": session_id, "messages": msgs}}
+
+
+@router.post("/chat/stream/resume/{session_id}")
+async def mu_chat_stream_resume(session_id: str, request: Request,
+                                user: dict = Depends(get_mu_user)):
+    """续流：刷新/重进页面后回放已产出的内容，并继续接收后续输出。
+
+    会话不在生成中（或不属于当前用户）时立即返回一帧 not_running，
+    前端静默忽略，不创建空气泡。
+    """
+    import queue as _queue
+    from fastapi.responses import StreamingResponse
+    from lobster_mu.chat_service import live_snapshot, live_subscribe, live_unsubscribe
+
+    _headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    snap = live_snapshot(session_id)
+    if not snap or snap.get("user_id") != user["id"]:
+        async def _not_running():
+            yield "data: " + _json.dumps(
+                {"type": "not_running", "session_id": session_id}) + "\n\n"
+        return StreamingResponse(_not_running(), media_type="text/event-stream", headers=_headers)
+
+    async def _gen():
+        q = None
+        try:
+            # 1) 告知前端本次为续流（前端据此点亮"执行中"并校准计时起点）
+            yield "data: " + _json.dumps(
+                {"type": "resumed", "session_id": session_id,
+                 "started_at": int(snap["started_at"] * 1000),
+                 "truncated": bool(snap.get("truncated"))}, ensure_ascii=False) + "\n\n"
+            # 2) 回放已产出帧。跳过确认弹窗帧：那是上一次连接里已过期的人机确认，
+            #    重放会让前端弹出一个后端早已不再等待的确认框。
+            for frame in snap["frames"]:
+                if '"type": "confirm"' in frame or '"type":"confirm"' in frame:
+                    continue
+                yield frame
+            if snap.get("done"):
+                return
+            # 3) 继续实时推送后续输出
+            q = live_subscribe(session_id)
+            if q is None:
+                return
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    item = await asyncio.to_thread(q.get, timeout=15)
+                except _queue.Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    break
+                yield item
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if q is not None:
+                live_unsubscribe(session_id, q)
+
+    return StreamingResponse(_gen(), media_type="text/event-stream", headers=_headers)
 
 
 @router.delete("/chat/session/{session_id}")

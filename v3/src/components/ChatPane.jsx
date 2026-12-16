@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { Send, Paperclip, X, Check, Bot, Image as ImageIcon, BookOpen, ChevronDown, ChevronUp, Download, FileText, FileImage, FileType, ShieldAlert, CheckCircle, XCircle, Loader2, Package, TerminalSquare, Cpu, Puzzle, Wrench } from 'lucide-react'
 import { apiGet, apiPost, apiStream, formatSize } from '../api/client'
-import { isImageFile, isPdfFile, isOfficeFile, isTextFile } from '../utils/highlight'
+import { isImageFile, isPdfFile, isOfficeFile, isTextFile, highlightPythonCode } from '../utils/highlight'
 import MarkdownContent from './MarkdownContent'
 import ToolCallCard from './ToolCallCard'
 import FileViewer from './FileViewer'
@@ -218,18 +218,29 @@ function ActivityBlock({ thinking, events, streaming, elapsed, liveStatus, userQ
             </div>
           )}
           {evs.map((ev, i) => {
+            // 只有"当前正在进行的步骤"才转圈：任务结束（streaming=false）或已有更新的
+            // 步骤接替后，旧的 generating/executing 事件一律显示静态图标，
+            // 否则展开面板后会看到结束后仍在无限旋转的转圈图标。
+            const isActive = streaming && running === ev
             if (ev.stage === 'generating') {
               return (
                 <div key={i}>
                   <div className="flex items-center gap-1.5 t-text-muted">
-                    <Loader2 className="w-3 h-3 animate-spin t-text-accent shrink-0" />
+                    {isActive ? (
+                      <Loader2 className="w-3 h-3 animate-spin t-text-accent shrink-0" />
+                    ) : (
+                      <CheckCircle className="w-3 h-3 shrink-0" />
+                    )}
                     <span>{ev.text || '正在让模型编写脚本…'}</span>
                   </div>
                   {ev.draft && (
-                    <pre className="mt-1 p-2 rounded-md t-bg-panel border t-border t-text-faint text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
-                      {ev.draft}
-                      <span className="inline-block w-1.5 h-3 bg-current animate-pulse ml-0.5 align-middle" />
-                    </pre>
+                    <pre
+                      className="python-highlight mt-1 p-2 rounded-md t-bg-panel border t-border text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-words max-h-40 overflow-y-auto"
+                      dangerouslySetInnerHTML={{
+                        __html: highlightPythonCode(ev.draft)
+                          + (isActive ? '<span class="inline-block w-1.5 h-3 bg-current animate-pulse ml-0.5 align-middle"></span>' : ''),
+                      }}
+                    />
                   )}
                 </div>
               )
@@ -247,10 +258,13 @@ function ActivityBlock({ thinking, events, streaming, elapsed, liveStatus, userQ
                     {codeOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
                   </button>
                   {codeOpen && (
-                    <pre className="mt-1.5 p-2 rounded-md t-bg-panel border t-border t-text-muted text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-words max-h-60 overflow-y-auto">
-                      {ev.code}
-                      {ev.truncated && '\n…（代码过长已截断展示，完整代码见产物文件）'}
-                    </pre>
+                    <pre
+                      className="python-highlight mt-1.5 p-2 rounded-md t-bg-panel border t-border text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-words max-h-60 overflow-y-auto"
+                      dangerouslySetInnerHTML={{
+                        __html: highlightPythonCode(ev.code)
+                          + (ev.truncated ? '\n<span class="t-text-fainter">…（代码过长已截断展示，完整代码见产物文件）</span>' : ''),
+                      }}
+                    />
                   )}
                 </div>
               )
@@ -258,7 +272,11 @@ function ActivityBlock({ thinking, events, streaming, elapsed, liveStatus, userQ
             if (ev.stage === 'executing') {
               return (
                 <div key={i} className="flex items-center gap-1.5 t-text-muted">
-                  <Loader2 className="w-3 h-3 animate-spin t-text-accent shrink-0" />
+                  {isActive ? (
+                    <Loader2 className="w-3 h-3 animate-spin t-text-accent shrink-0" />
+                  ) : (
+                    <TerminalSquare className="w-3 h-3 shrink-0" />
+                  )}
                   <span>{ev.text || '正在沙箱中执行…'}</span>
                 </div>
               )
@@ -859,17 +877,29 @@ function ChatPane({
       const stamp = new Date(entry.finishedAt || Date.now()).toISOString()
       writeMessages(entry.sid, (prev) => {
         const arr = [...prev]
-        const last = arr[arr.length - 1]
-        if (last && last.role === 'assistant' && last.streaming) {
-          arr[arr.length - 1] = { ...last, content, timestamp: stamp, streaming: !done, ...(entry.meta || {}) }
+        // 按本轮流式任务的唯一标识定位气泡：刷新续流时历史消息与实时内容可能交错写入，
+        // 若只判断"最后一条是不是流式中"，时序错位会把同一轮输出新建出第二个气泡。
+        const idx = entry.streamKey
+          ? arr.findIndex((m) => m.streamKey && m.streamKey === entry.streamKey)
+          : -1
+        if (idx >= 0) {
+          arr[idx] = { ...arr[idx], content, timestamp: stamp, streaming: !done, ...(entry.meta || {}) }
         } else {
-          arr.push({ role: 'assistant', content, timestamp: stamp, streaming: !done, ...(entry.meta || {}) })
+          const last = arr[arr.length - 1]
+          if (last && last.role === 'assistant' && last.streaming) {
+            arr[arr.length - 1] = { ...last, content, timestamp: stamp, streaming: !done, ...(entry.meta || {}) }
+          } else {
+            arr.push({
+              role: 'assistant', content, timestamp: stamp, streaming: !done,
+              streamKey: entry.streamKey, ...(entry.meta || {}),
+            })
+          }
         }
         return arr
       })
-      if (done) maybeChimeTaskDone(entry)
+      if (done && entryForView() === entry) maybeChimeTaskDone(entry)
     },
-    [writeMessages]
+    [writeMessages, entryForView]
   )
 
   const finalizeEntry = useCallback(
@@ -885,15 +915,23 @@ function ChatPane({
       }
       const stamp = new Date(entry.finishedAt).toISOString()
       writeMessages(entry.sid, (prev) => {
+        const idx = entry.streamKey
+          ? prev.findIndex((m) => m.streamKey && m.streamKey === entry.streamKey)
+          : -1
+        if (idx >= 0) {
+          const arr = [...prev]
+          arr[idx] = { ...arr[idx], timestamp: stamp, streaming: false, ...(entry.meta || {}) }
+          return arr
+        }
         const last = prev[prev.length - 1]
         if (last && last.role === 'assistant' && last.streaming) {
           return [...prev.slice(0, -1), { ...last, timestamp: stamp, streaming: false, ...(entry.meta || {}) }]
         }
         return prev
       })
-      if (!options.quiet) maybeChimeTaskDone(entry)
+      if (!options.quiet && entryForView() === entry) maybeChimeTaskDone(entry)
     },
-    [writeMessages]
+    [writeMessages, entryForView]
   )
 
   // 若该 entry 正被浏览，把它的指示器状态（状态条/计时/确认弹窗）镜像到渲染态
@@ -1139,6 +1177,186 @@ function ChatPane({
     [addImageFiles]
   )
 
+  // 续流解析：与 sendMessage 内联的帧解析保持一致（新增帧类型时两处需同步）。
+  // 用于刷新/重进页面后，把后台已产出的内容补回来并继续接收后续输出。
+  const consumeResumeStream = useCallback(
+    async (entry, response) => {
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith('data:')) continue
+          let data
+          try {
+            data = JSON.parse(trimmed.substring(5).trim())
+          } catch {
+            continue
+          }
+          if (data.type === 'not_running') {
+            entry.notRunning = true
+            return
+          }
+          if (data.type === 'resumed') {
+            // 服务端确认仍在生成：此刻才点亮"执行中"，避免切会话时的状态闪烁
+            entry.resumed = true
+            if (data.started_at) entry.startTs = data.started_at
+            // 后端已确认真在跑 → 正式加入 streamsRef（之前只挂在局部探测）
+            streamsRef.current[entry.sid] = entry
+            notifyStreams()
+            syncEntryUi(entry)
+            continue
+          }
+          if (data.success === false) {
+            entry.error = data.error || '请求失败'
+            continue
+          }
+          if (data.type === 'status' && data.text != null) {
+            entry.status = data.text
+            syncEntryUi(entry)
+            continue
+          }
+          if (data.type === 'confirm') {
+            // 续流不重复弹确认框（后端回放已跳过，实时帧也一律忽略）
+            continue
+          }
+          if (data.type === 'thinking' && data.content) {
+            entry.status = ''
+            entry.thinking += data.content
+            applyToEntry(entry, entry.content, false, { thinking: entry.thinking })
+            continue
+          }
+          if (data.type === 'tool_progress') {
+            const ev = {
+              stage: data.stage || '',
+              text: data.text || '',
+              name: data.name || '',
+              desc: data.desc || '',
+              code: data.code || '',
+              truncated: !!data.truncated,
+              output: data.output || '',
+              error: data.error || '',
+              files: Array.isArray(data.files) ? data.files : [],
+              draft: data.draft || '',
+              stage_success: data.stage_success,
+            }
+            const prev = entry.procEvents[entry.procEvents.length - 1]
+            const mergeable = prev && prev.stage === ev.stage
+              && (ev.stage === 'generating' || ev.stage === 'fixing')
+            entry.procEvents = mergeable
+              ? [...entry.procEvents.slice(0, -1), { ...prev, ...ev }]
+              : [...entry.procEvents, ev]
+            applyToEntry(entry, entry.content, false, {
+              thinking: entry.thinking,
+              procEvents: entry.procEvents,
+            })
+            continue
+          }
+          if (data.type === 'reclassify' && data.to === 'thinking') {
+            entry.thinking += entry.content
+            entry.content = ''
+            applyToEntry(entry, '', false, { thinking: entry.thinking })
+            continue
+          }
+          if (data.content) {
+            entry.status = ''
+            entry.content += data.content
+            applyToEntry(entry, entry.content, false)
+            syncEntryUi(entry)
+          }
+          if (data.done) {
+            entry.status = ''
+            const meta = {}
+            if (data.model_name) meta.model_name = data.model_name
+            if (data.token_stats) meta.token_stats = data.token_stats
+            if (data.knowledge_sources && data.knowledge_sources.length > 0) {
+              meta.knowledge_sources = data.knowledge_sources
+            }
+            if (data.files && data.files.length > 0) meta.files = data.files
+            if (data.suggestions && data.suggestions.length > 0) meta.suggestions = data.suggestions
+            if (entry.thinking) meta.thinking = entry.thinking
+            applyToEntry(entry, entry.content, true, meta)
+          }
+        }
+      }
+      if (entry.content) finalizeEntry(entry)
+    },
+    [applyToEntry, syncEntryUi, finalizeEntry, notifyStreams]
+  )
+
+  // 刷新/重进/切回会话时：若该会话仍在后台生成，接上续流把已产出的内容补回来。
+  // 不在生成中时后端返回 not_running，此处静默收尾（不留空气泡、不闪状态条）。
+  // 关键：探测阶段 entry 不进 streamsRef，等后端确认 resumed 才正式加入，
+  // 避免把"正在探测但实际不在跑"的会话 id 带进 runningSids 列表，
+  // 导致 Workbench 的 loadSessionMessages 守卫误拦、历史消息永远不被 setMessages——页面空白。
+  useEffect(() => {
+    const sid = sessionId
+    if (!sid || streamsRef.current[sid]) return
+    const entry = {
+      sid,
+      controller: new AbortController(),
+      // 本轮流式任务的唯一标识：写入消息时据此定位气泡，避免重复创建
+      streamKey: `${sid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      startTs: Date.now(),
+      status: '',
+      error: '',
+      confirm: null,
+      confirmResolve: null,
+      done: false,
+      content: '',
+      thinking: '',
+      procEvents: [],
+      meta: null,
+      newSessionId: sid,
+      resumed: false,
+      notRunning: false,
+    }
+    let cancelled = false
+    // ⚠️ 不在此处 streamsRef.current[sid] = entry —— 避免污染 runningSids
+    ;(async () => {
+      try {
+        const resp = await apiStream(
+          `/chat/stream/resume/${sid}`,
+          { session_id: sid },
+          entry.controller.signal
+        )
+        if (cancelled) return
+        await consumeResumeStream(entry, resp)
+      } catch (e) {
+        if (e.name !== 'AbortError') console.error('续流失败:', e)
+      } finally {
+        entry.done = true
+        // 只有后端确认过 resumed（真在跑）才需要正式清理 + 通知
+        if (entry.resumed && !entry.notRunning) {
+          syncEntryUi(entry)
+          delete streamsRef.current[sid]
+          notifyStreams()
+          onRefreshSessions?.()
+        }
+        // not_running 或探测失败：entry 从未进过 streamsRef，无需清理 UI
+      }
+    })()
+    return () => {
+      cancelled = true
+      try {
+        entry.controller.abort()
+      } catch {
+        // 忽略
+      }
+      // cleanup 时若已正式加入 streamsRef（比如 resumed 后又立即被切走），也要清理
+      if (streamsRef.current[sid] === entry) delete streamsRef.current[sid]
+    }
+    // 只依赖 sessionId：其余回调内部只读写 ref / 稳定的 setter，
+    // 若把它们列入依赖，messages 变化会反复中断重连，导致续流反复重放。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId])
+
   const sendMessage = async (overrideText) => {
     const message = (typeof overrideText === 'string' ? overrideText : inputValue).trim()
     const curEntry = entryForView()
@@ -1151,6 +1369,8 @@ function ChatPane({
     const entry = {
       sid: sessionId || '__pending__',
       controller: new AbortController(),
+      // 本轮流式任务的唯一标识：写入消息时据此定位气泡，避免重复创建
+      streamKey: `k-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       startTs: Date.now(),
       status: '',
       error: '',

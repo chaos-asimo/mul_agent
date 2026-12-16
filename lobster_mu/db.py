@@ -33,6 +33,7 @@ DDL = [
         user_id    INTEGER NOT NULL,
         title      TEXT DEFAULT '',
         starred    INTEGER NOT NULL DEFAULT 0,
+        is_deleted INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )""",
@@ -409,6 +410,8 @@ _KB_DOCS_MIGRATION_COLUMNS = [
 
 _SESSION_MIGRATION_COLUMNS = [
     ("starred", "INTEGER NOT NULL DEFAULT 0"),
+    # 软删除标记：1=用户已删除（仅管理员可见/可恢复），0=正常
+    ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 # 助手消息关联的本轮产物文件（[{name,size,summary,download_url}]），

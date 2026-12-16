@@ -108,12 +108,16 @@ def _invalidate(user_id: int, session_id: str = None):
 
 
 def get_or_create_session(user_id: int, session_id: str = None, title: str = "") -> str:
-    """返回属于该用户的会话 id；不存在则创建（落库）"""
+    """返回属于该用户的会话 id；不存在则创建（落库）
+
+    已软删除（is_deleted=1）的会话视为不存在，避免用户用被删除的 session_id
+    又把会话“复活”出来——会创建一个新会话。
+    """
     if session_id:
         conn = get_conn()
         try:
             row = conn.execute(
-                "SELECT id FROM mu_chat_sessions WHERE id = ? AND user_id = ?",
+                "SELECT id FROM mu_chat_sessions WHERE id = ? AND user_id = ? AND is_deleted = 0",
                 (session_id, user_id),
             ).fetchone()
         finally:
@@ -225,14 +229,18 @@ def attach_files_to_last_message(user_id: int, session_id: str, files: list) -> 
     return True
 
 
-def get_messages(user_id: int, session_id: str) -> list:
-    """返回该会话消息（校验归属）"""
+def get_messages(user_id: int, session_id: str, include_deleted: bool = False) -> list:
+    """返回该会话消息（校验归属）。
+
+    include_deleted=False 时，已软删除的会话对普通用户不可见（返回 None）；
+    管理员查看时传 True 可读取已删除会话的消息。
+    """
     conn = get_conn()
     try:
-        row = conn.execute(
-            "SELECT id FROM mu_chat_sessions WHERE id = ? AND user_id = ?",
-            (session_id, user_id),
-        ).fetchone()
+        sql = "SELECT id FROM mu_chat_sessions WHERE id = ? AND user_id = ?"
+        if not include_deleted:
+            sql += " AND is_deleted = 0"
+        row = conn.execute(sql, (session_id, user_id)).fetchone()
         if not row:
             return None
     finally:
@@ -240,15 +248,25 @@ def get_messages(user_id: int, session_id: str) -> list:
     return list(_cache_get(user_id, session_id))
 
 
-def list_sessions(user_id: int) -> list:
+def list_sessions(user_id: int, include_deleted: bool = False) -> list:
+    """列出用户的会话。
+
+    include_deleted=False（默认）：仅返回未删除的会话（普通用户视角）；
+    include_deleted=True：返回全部会话（含已软删除），供管理员审计/恢复使用，
+    每条结果会带上 is_deleted 字段。
+    """
     conn = get_conn()
     try:
-        rows = conn.execute(
-            "SELECT s.id, s.title, s.starred, s.created_at, s.updated_at, COUNT(m.id) AS message_count"
+        sql = (
+            "SELECT s.id, s.title, s.starred, s.is_deleted, s.created_at, s.updated_at,"
+            " COUNT(m.id) AS message_count"
             " FROM mu_chat_sessions s LEFT JOIN mu_chat_messages m ON m.session_id = s.id"
-            " WHERE s.user_id = ? GROUP BY s.id ORDER BY s.starred DESC, s.updated_at DESC",
-            (user_id,),
-        ).fetchall()
+            " WHERE s.user_id = ?"
+        )
+        if not include_deleted:
+            sql += " AND s.is_deleted = 0"
+        sql += " GROUP BY s.id ORDER BY s.starred DESC, s.updated_at DESC"
+        rows = conn.execute(sql, (user_id,)).fetchall()
     finally:
         conn.close()
     result = []
@@ -260,20 +278,23 @@ def list_sessions(user_id: int) -> list:
                 preview = msgs[-1]["content"][:50]
         except Exception:
             pass
-        result.append({
+        item = {
             "id": r["id"], "title": r["title"], "message_count": r["message_count"],
             "starred": bool(r["starred"]),
             "created_at": r["created_at"], "last_used": r["updated_at"], "preview": preview,
-        })
+        }
+        if include_deleted:
+            item["is_deleted"] = bool(r["is_deleted"])
+        result.append(item)
     return result
 
 
 def toggle_star(user_id: int, session_id: str) -> bool:
-    """切换会话星标（置顶/取消），返回切换后的星标状态；会话不存在返回 None"""
+    """切换会话星标（置顶/取消），返回切换后的星标状态；会话不存在（含已软删除）返回 None"""
     conn = get_conn()
     try:
         row = conn.execute(
-            "SELECT starred FROM mu_chat_sessions WHERE id = ? AND user_id = ?",
+            "SELECT starred FROM mu_chat_sessions WHERE id = ? AND user_id = ? AND is_deleted = 0",
             (session_id, user_id),
         ).fetchone()
         if row is None:
@@ -290,6 +311,45 @@ def toggle_star(user_id: int, session_id: str) -> bool:
 
 
 def delete_session(user_id: int, session_id: str) -> bool:
+    """软删除会话：仅标记 is_deleted=1，保留消息/摘要，管理员仍可见可恢复。
+
+    返回是否有会话被标记（会话不存在或已删除返回 False）。
+    """
+    now = _now()
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            "UPDATE mu_chat_sessions SET is_deleted = 1, updated_at = ?"
+            " WHERE id = ? AND user_id = ? AND is_deleted = 0",
+            (now, session_id, user_id),
+        )
+        conn.commit()
+        deleted = cur.rowcount > 0
+    finally:
+        conn.close()
+    _invalidate(user_id, session_id)
+    return deleted
+
+
+def restore_session(user_id: int, session_id: str) -> bool:
+    """管理员恢复已软删除的会话（is_deleted=1 → 0）。"""
+    now = _now()
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            "UPDATE mu_chat_sessions SET is_deleted = 0, updated_at = ?"
+            " WHERE id = ? AND user_id = ? AND is_deleted = 1",
+            (now, session_id, user_id),
+        )
+        conn.commit()
+        restored = cur.rowcount > 0
+    finally:
+        conn.close()
+    return restored
+
+
+def purge_session(user_id: int, session_id: str) -> bool:
+    """管理员彻底删除：物理删除会话及其消息、摘要（不可恢复）。"""
     conn = get_conn()
     try:
         cur = conn.execute(
@@ -302,19 +362,22 @@ def delete_session(user_id: int, session_id: str) -> bool:
             "DELETE FROM mu_session_summaries WHERE session_id = ? AND user_id = ?", (session_id, user_id)
         )
         conn.commit()
-        deleted = cur.rowcount > 0
+        purged = cur.rowcount > 0
     finally:
         conn.close()
     _invalidate(user_id, session_id)
-    return deleted
+    return purged
 
 
 def clear_sessions(user_id: int):
+    """清空用户全部会话（软删除），保留消息/摘要供管理员审计。"""
+    now = _now()
     conn = get_conn()
     try:
-        conn.execute("DELETE FROM mu_chat_sessions WHERE user_id = ?", (user_id,))
-        conn.execute("DELETE FROM mu_chat_messages WHERE user_id = ?", (user_id,))
-        conn.execute("DELETE FROM mu_session_summaries WHERE user_id = ?", (user_id,))
+        conn.execute(
+            "UPDATE mu_chat_sessions SET is_deleted = 1, updated_at = ? WHERE user_id = ? AND is_deleted = 0",
+            (now, user_id),
+        )
         conn.commit()
     finally:
         conn.close()

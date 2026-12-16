@@ -99,6 +99,25 @@ def _sandbox_startup_check():
         f"fallback={cfg.fallback}, admin_mode={cfg.admin_mode}, network={cfg.network}"
     )
 
+    # DooD 路径映射自检：容器内跑 docker run --mount 时，source 必须是宿主机路径
+    if in_container:
+        try:
+            from lobster_mu import sandbox as _sandbox
+            if cfg.host_app_dir:
+                logger.info(f"[沙箱] 宿主机项目根(HOST_APP_DIR): {cfg.host_app_dir}")
+            else:
+                _mounts = _sandbox._container_mount_table()
+                if _mounts:
+                    logger.info("[沙箱] 未设 HOST_APP_DIR，已按容器挂载表自动映射宿主机路径")
+                else:
+                    logger.warning(
+                        "[沙箱] 未设 HOST_APP_DIR 且无法读取容器挂载表，"
+                        "脚本产物可能报 bind source path does not exist；"
+                        "请在 .env 设置 HOST_APP_DIR=<宿主机项目根绝对路径>"
+                    )
+        except Exception as e:
+            logger.warning(f"[沙箱] 路径映射自检失败: {e}")
+
     # 中文字体自检（宿主机侧生成 PDF/图片时使用；沙箱镜像内字体见 sandbox/Dockerfile）
     try:
         from lobster_mu import font_utils

@@ -23,6 +23,11 @@ _MULTI_STEP = re.compile(r"先.{0,20}(再|然后|接着|最后)|然后|接着|�
 _ANALYSIS = re.compile(r"对比|比较|分析|梳理|总结|拆解|逐步|详细|全面|深度")
 _SIMPLE = re.compile(r"简单|一句话|快速|直接|简单说|大概|简要")
 _ENUM = re.compile(r"[①②③④⑤⑥⑦⑧⑨⑩]|\b[1-9][\.、]")
+# 循环/批量信号：这类任务的轮数由数据条数决定，只加 1~2 分必然中途被截断，
+# 需要按并列实体数放大步数预算（每轮至少「取数 + 处理」两步）。
+_LOOP = re.compile(r"逐个|逐条|逐项|逐一|挨个|依次|循环|遍历|批量|每个|每条|每项|每份|每个文件|分别")
+# 循环任务单轮额外加步的上限，避免一个长句把预算抬到无意义的大值
+_LOOP_STEP_CAP = 10
 
 _INTENT_BONUS: Dict[Optional[str], int] = {
     "script_create": 2,
@@ -44,13 +49,14 @@ _CLASSIFY_PROMPT = """你是一个任务复杂度分析器。请判断下面用�
 
 JSON 字段：
 - complexity: "simple" | "medium" | "complex"
-- steps: 2 到 8 之间的整数（simple 建议 2-3，medium 建议 4-5，complex 建议 6-8）
+- steps: 2 到 {hi} 之间的整数（simple 建议 2-3，medium 建议 4-6，complex 建议 7-{hi}）
 - reason: 不超过 30 字的中文理由
 
 判定参考：
 - 简单寒暄、一句话事实问答、无需调用工具 → simple（2-3 步）
-- 需要 1-2 次工具（单次检索/读文件/生成）或轻微推理 → medium（4-5 步）
-- 多步骤串联（先查再算再写）、多子问题、对比分析、写代码并执行调试、批量处理 → complex（6-8 步）
+- 需要 1-2 次工具（单次检索/读文件/生成）或轻微推理 → medium（4-6 步）
+- 多步骤串联（先查再算再写）、多子问题、对比分析、写代码并执行调试 → complex
+- 需要循环/批量处理多条数据（逐个、逐条、遍历、批量、每个）→ complex，步数按数据条数给足
 
 用户问题：
 {message}
@@ -62,7 +68,12 @@ def _content_hash(text: str) -> str:
 
 
 def estimate_heuristic(message: str, intent_tool: Optional[str] = None) -> int:
-    """确定性启发式估算（降级兜底）。仅依赖问题内容，天然每任务独立。"""
+    """确定性启发式估算（降级兜底）。仅依赖问题内容，天然每任务独立。
+
+    循环/批量任务按并列实体数放大预算：这类任务每一步通常只能推进一个实体，
+    只加 1~2 分会让多轮循环在跑到一半时被 max_steps 截断。
+    步数给多是安全的（模型做完就停），给少才会截断，所以宁可高估。
+    """
     msg = message or ""
     score = 3
     n = len(msg)
@@ -78,14 +89,27 @@ def estimate_heuristic(message: str, intent_tool: Optional[str] = None) -> int:
         score += 1
     subs = len(re.findall(r"[?？;；]", msg)) + len(_ENUM.findall(msg))
     score += subs // 2
+    if _LOOP.search(msg):
+        entities = [x for x in _ENTITY_SPLIT.split(msg) if len(x.strip()) >= 2]
+        # 数据条数不可知时（「遍历目录下所有文件」）至少按 3 轮估，避免只给 1 轮额度
+        loops = max(len(entities), len(_ENUM.findall(msg)), 3)
+        score += min(_LOOP_STEP_CAP, 2 * loops)
     score += _INTENT_BONUS.get(intent_tool, 0)
     if intent_tool is None and _SIMPLE.search(msg):
         score -= 1
     return score
 
 
-def _complexity_to_steps(complexity: Optional[str]) -> Optional[int]:
-    return {"simple": 3, "medium": 5, "complex": 7}.get((complexity or "").lower())
+def _complexity_to_steps(complexity: Optional[str], hi: int = 8) -> Optional[int]:
+    """复杂度标签 → 步数。complex 随全局上限放大，否则配置了 20 步也用不上。"""
+    level = (complexity or "").lower()
+    if level == "simple":
+        return 3
+    if level == "medium":
+        return min(5, hi)
+    if level == "complex":
+        return min(hi, max(7, hi // 2 + 2))
+    return None
 
 
 _ENTITY_SPLIT = re.compile(r"[、,，;；]")
@@ -134,13 +158,13 @@ def _parse_json_answer(text: str) -> Optional[Dict[str, Any]]:
 
 
 def _call_cheap_model(adapter, message: str, intent_tool: Optional[str],
-                      timeout: float) -> Optional[Dict[str, Any]]:
+                      timeout: float, hi: int = 8) -> Optional[Dict[str, Any]]:
     """用轻量模型做一次分类；成功返回解析后的 dict，失败/超时返回 None。"""
     if adapter is None or not hasattr(adapter, "chat"):
         return None
 
     def _run():
-        _prompt = _CLASSIFY_PROMPT.format(message=message or "")[:4000]
+        _prompt = _CLASSIFY_PROMPT.format(message=message or "", hi=hi)[:4000]
         msgs = [{"role": "user", "content": _prompt}]
         try:
             resp = adapter.chat(msgs, temperature=0.2)
@@ -221,8 +245,9 @@ def resolve_max_steps(
 
     meta: Dict[str, Any] = {"source": "heuristic", "complexity": None, "reason": ""}
     steps: Optional[int] = None
+    heuristic = estimate_heuristic(message, intent_tool)
 
-    obj = _call_cheap_model(cheap_adapter, message, intent_tool, timeout) if cheap_adapter else None
+    obj = _call_cheap_model(cheap_adapter, message, intent_tool, timeout, hi) if cheap_adapter else None
     if obj:
         raw_steps = obj.get("steps")
         try:
@@ -231,14 +256,18 @@ def resolve_max_steps(
             steps = None
         complexity = obj.get("complexity")
         if steps is None:
-            steps = _complexity_to_steps(complexity)
+            steps = _complexity_to_steps(complexity, hi)
         if steps is not None:
             meta["source"] = "llm"
             meta["complexity"] = complexity
             meta["reason"] = str(obj.get("reason", ""))[:60]
+            # 循环/批量任务：模型容易只看问句表面低估轮数，用启发式抬到足够步数
+            if _LOOP.search(message or "") and steps < heuristic:
+                steps = heuristic
+                meta["source"] = "llm+loop_floor"
 
     if steps is None:
-        steps = estimate_heuristic(message, intent_tool)
+        steps = heuristic
         # 启发式也映射一个复杂度标签便于观测
         meta["complexity"] = "simple" if steps <= 3 else ("medium" if steps <= 5 else "complex")
 

@@ -10,6 +10,8 @@
 见 spec/user-command-sandbox/spec.md §2。
 """
 import abc
+import json
+import logging
 import os
 import re
 import shlex
@@ -24,6 +26,8 @@ from lobster_mu.db import BASE_DIR
 from lobster_mu import sandbox_config, font_utils
 
 _CFG = sandbox_config.config
+
+logger = logging.getLogger(__name__)
 
 # 全局 Docker CLI 调用并发上限（§4.3）
 _GLOBAL_DOCKER_SEMAPHORE = threading.Semaphore(16)
@@ -44,18 +48,98 @@ def _packages_bootstrap(target: str = "/packages") -> str:
 
 _APP_PATH_RE = re.compile(r"""(['\"])/app(?=/|['\"])""")
 
+# 完整宿主机路径段（优先匹配）：模型偶尔从上下文推断出真实目录结构，写出
+# /app/web/static/lobster-claw-files/25/report.pdf 这种"全路径"。沙箱里 workdir
+# 已经是用户产物目录（/work = lobster-claw-files/{uid}/），所以要把整段
+# /app/web/static/<type>/<uid> 一次性替换成 workdir，避免重写后出现
+# /work/web/static/lobster-claw-files/25/report.pdf 这种根本不存在的路径。
+_FULL_PATH_RE = re.compile(
+    r"""(['\"])/app/web/static/(lobster-claw-files|uploads/claw|mu-files)/\d+"""
+)
+
 
 def _rewrite_app_paths(code: str, workdir: str) -> str:
     """把脚本中硬编码的 /app 绝对路径重写到真实可写工作目录。
 
-    AI 生成的脚本常假设部署目录是 /app（主容器路径），但沙箱内 /app 属镜像根
-    文件系统、非 root 用户不可写，os.makedirs('/app') 会抛 PermissionError。
-    这里在注入执行前把字符串字面量中的 '/app'、"/app/xxx" 统一改写到实际工作目录。
+    重写分两层：
+    1) 完整路径段（优先）：/app/web/static/<type>/<uid> + 后缀 → workdir + 后缀
+       例: /app/web/static/lobster-claw-files/25/report.pdf → /work/report.pdf
+    2) 兜底（通用）：/app/xxx → workdir/xxx （原逻辑，覆盖其他 /app 系统路径）
     """
     if not code or not workdir:
         return code
     wd = workdir.rstrip("/") or "/"
-    return _APP_PATH_RE.sub(lambda m: m.group(1) + wd, code)
+    # 先做完整路径段替换（带 uid 的那三个用户目录）
+    code = _FULL_PATH_RE.sub(lambda m: m.group(1) + wd, code)
+    # 再做通用 /app 兜底替换
+    code = _APP_PATH_RE.sub(lambda m: m.group(1) + wd, code)
+    return code
+
+
+# ---------------------------------------------------------------- 宿主机路径映射
+# 本服务自身可能跑在容器里（Docker-out-of-Docker），而 docker run --mount 的
+# source 必须由宿主机 docker daemon 解析。若把容器内路径（如 /app/web/static/
+# lobster-claw-files/25）直接当 source，daemon 在宿主机找不到该目录，报错：
+#   bind source path does not exist: /app/web/static/lobster-claw-files/25
+# 这不是权限问题，而是路径命名空间不一致。下面按本容器的挂载表做翻译。
+_HOST_MOUNTS_CACHE: dict = {"loaded": False, "mounts": []}
+
+
+def _self_container_id() -> str:
+    """取本进程所在容器 id：优先 cgroup 里的 64/12 位 hex，退化用 hostname。"""
+    for path in ("/proc/self/cgroup", "/proc/1/cgroup"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    for seg in reversed(line.strip().split("/")):
+                        if re.fullmatch(r"[0-9a-f]{12,64}", seg):
+                            return seg
+        except OSError:
+            continue
+    # docker compose 默认把容器 id 前缀设为 hostname
+    return (os.environ.get("HOSTNAME") or "").strip()
+
+
+def _container_mount_table() -> list:
+    """读取本容器的挂载表 [(容器内路径, 宿主机路径)]，按前缀长度降序。"""
+    if _HOST_MOUNTS_CACHE["loaded"]:
+        return _HOST_MOUNTS_CACHE["mounts"]
+    _HOST_MOUNTS_CACHE["loaded"] = True  # 挂载表运行期不变，失败也缓存避免反复拖慢
+    if not os.path.exists("/.dockerenv"):
+        return _HOST_MOUNTS_CACHE["mounts"]  # 直跑宿主机，无需翻译
+    cid = _self_container_id()
+    if not cid:
+        return _HOST_MOUNTS_CACHE["mounts"]
+    try:
+        proc = subprocess.run(
+            ["docker", "inspect", "--format", "{{json .Mounts}}", cid],
+            capture_output=True, timeout=5,
+        )
+        if proc.returncode != 0:
+            return _HOST_MOUNTS_CACHE["mounts"]
+        items = json.loads(proc.stdout.decode("utf-8", "replace").strip() or "[]")
+        mounts = []
+        for m in items or []:
+            src, dst = m.get("Source"), m.get("Destination")
+            if src and dst:
+                mounts.append((os.path.abspath(dst), os.path.abspath(src)))
+        mounts.sort(key=lambda x: len(x[0]), reverse=True)  # 最长前缀优先
+        _HOST_MOUNTS_CACHE["mounts"] = mounts
+        logger.info("[沙箱] 自动探测宿主机路径映射: %s", mounts)
+    except Exception as e:  # 探测失败不影响原有逻辑，仅回退
+        logger.warning("[沙箱] 自动探测宿主机挂载表失败: %s", e)
+    return _HOST_MOUNTS_CACHE["mounts"]
+
+
+def _translate_container_path(path: str) -> str:
+    """容器内绝对路径 → 宿主机路径；无匹配返回空串。"""
+    ap = os.path.abspath(path)
+    for dst, src in _container_mount_table():
+        if ap == dst:
+            return src
+        if ap.startswith(dst + os.sep):
+            return os.path.join(src, ap[len(dst) + 1:])
+    return ""
 
 
 # 用户脚本归档目录：宿主机 data/private/scripts/<user_id>/（不挂载进沙箱，仅宿主机留存）
@@ -531,15 +615,27 @@ class DockerExecutor(SandboxExecutor):
             pass
 
     def _host_path(self, path: str) -> str:
-        """Docker-out-of-Docker 路径翻译：容器内 BASE_DIR 下的路径映射到宿主机。
-        未配置 host_app_dir 时原样返回（直跑宿主机场景）。"""
+        """容器内路径 → 宿主机真实路径（Docker-out-of-Docker）。
+
+        1) 显式配置了 HOST_APP_DIR：按 BASE_DIR 整体替换（最精确）；
+        2) 未配置但在容器内：按本容器挂载表自动翻译
+           （如 /app/web/static/lobster-claw-files/25 → /opt/xxx/web/static/lobster-claw-files/25）；
+        3) 都不可用时原样返回（直跑宿主机场景）。
+
+        不翻译会让 daemon 在宿主机找不到 source，报
+        "bind source path does not exist: <容器内路径>"——那是路径命名空间不一致，
+        不是权限问题。
+        """
         host_app = (_CFG.host_app_dir or "").rstrip("/")
-        if not host_app:
+        if host_app:
+            base = str(BASE_DIR).rstrip("/")
+            ap = os.path.abspath(path)
+            if ap == base or ap.startswith(base + os.sep):
+                return host_app + ap[len(base):]
             return path
-        base = str(BASE_DIR).rstrip("/")
-        ap = os.path.abspath(path)
-        if ap == base or ap.startswith(base + os.sep):
-            return host_app + ap[len(base):]
+        translated = _translate_container_path(path)
+        if translated:
+            return translated
         return path
 
     def _build_mounts(self, user_id: int, work_dir: Optional[str]) -> list:

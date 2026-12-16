@@ -5,6 +5,7 @@ import os
 import queue
 import re
 import threading
+import time
 from collections import defaultdict
 from datetime import datetime
 from typing import Optional, Dict, List, Any
@@ -117,23 +118,71 @@ def _route_image_skill(user_id: int, message: str):
 _running_sessions: set = set()
 _running_sessions_lock = threading.Lock()
 
+# SSE 状态订阅者：user_id -> [queue.Queue[str]]，每条队列存已格式化的 SSE 事件文本。
+# 前端建立 EventSource 后收到 running 变更的被动推送，替代轮询。
+_sse_subscribers: Dict[int, List["queue.Queue"]] = defaultdict(list)
+_sse_lock = threading.Lock()
+_SSE_QUEUE_MAX = 64          # 单订阅者积压上限，满了直接丢帧（下次同步加载兜底）
+_SSE_KEEPALIVE_SEC = 15.0    # 心跳间隔，防代理/浏览器空闲断链
 
-def mark_session_running(session_id) -> None:
+
+def _sse_broadcast(user_id: int, payload: dict) -> None:
+    """向该用户所有 SSE 订阅者推送一条状态事件（JSON 文本帧）。"""
+    try:
+        frame = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    except Exception:
+        return
+    with _sse_lock:
+        queues = list(_sse_subscribers.get(user_id, []))
+    for q in queues:
+        try:
+            q.put_nowait(frame)
+        except Exception:
+            pass  # 队列满等异常直接丢帧，前端有同步加载兜底
+
+
+def subscribe_status_events(user_id: int) -> "queue.Queue":
+    """注册一个 SSE 订阅队列，返回队列供事件生成器消费。"""
+    q: "queue.Queue" = queue.Queue(maxsize=_SSE_QUEUE_MAX)
+    with _sse_lock:
+        _sse_subscribers[user_id].append(q)
+    return q
+
+
+def unsubscribe_status_events(user_id: int, q: "queue.Queue") -> None:
+    """移除 SSE 订阅队列（断开/出错时调用，防泄漏）。"""
+    with _sse_lock:
+        qs = _sse_subscribers.get(user_id)
+        if not qs:
+            return
+        try:
+            qs.remove(q)
+        except ValueError:
+            pass
+        if not qs:
+            _sse_subscribers.pop(user_id, None)
+
+
+def mark_session_running(session_id, user_id: int = None) -> None:
     if session_id is None:
         return
     try:
         with _running_sessions_lock:
             _running_sessions.add(str(session_id))
+        if user_id is not None:
+            _sse_broadcast(user_id, {"type": "running", "session_id": str(session_id), "running": True})
     except Exception:
         pass
 
 
-def mark_session_done(session_id) -> None:
+def mark_session_done(session_id, user_id: int = None) -> None:
     if session_id is None:
         return
     try:
         with _running_sessions_lock:
             _running_sessions.discard(str(session_id))
+        if user_id is not None:
+            _sse_broadcast(user_id, {"type": "running", "session_id": str(session_id), "running": False})
     except Exception:
         pass
 
@@ -141,6 +190,145 @@ def mark_session_done(session_id) -> None:
 def get_running_session_ids() -> set:
     with _running_sessions_lock:
         return set(_running_sessions)
+
+
+# ============ 进行中会话的实时输出缓冲（续流恢复） ============
+# 客户端刷新/重进页面后，通过 /chat/stream/resume/{sid} 先回放已产出的内容，
+# 再继续接收后续输出。缓冲是纯内存态：服务重启后失效，与 _running_sessions 一致。
+_LIVE_STREAMS: Dict[str, Dict[str, Any]] = {}
+_LIVE_LOCK = threading.RLock()
+_LIVE_MAX_CHARS = 200_000        # 单会话缓冲上限（字符），超限停止记录但仍继续广播
+_LIVE_TTL_AFTER_DONE = 120.0     # 生成结束后保留时长，供晚到的刷新回放
+
+
+def live_cleanup_expired() -> None:
+    """清理已结束且超过保留期的缓冲（惰性调用，无后台线程）。"""
+    now = time.time()
+    with _LIVE_LOCK:
+        expired = [
+            sid for sid, buf in _LIVE_STREAMS.items()
+            if buf.get("done") and now - (buf.get("finished_at") or now) > _LIVE_TTL_AFTER_DONE
+        ]
+        for sid in expired:
+            _LIVE_STREAMS.pop(sid, None)
+
+
+def live_start(session_id, user_id: int) -> None:
+    """开始一轮生成：登记该会话的输出缓冲。"""
+    if not session_id:
+        return
+    live_cleanup_expired()
+    with _LIVE_LOCK:
+        _LIVE_STREAMS[str(session_id)] = {
+            "user_id": user_id,
+            "frames": [],
+            "chars": 0,
+            "truncated": False,
+            "done": False,
+            "started_at": time.time(),
+            "finished_at": None,
+            "subs": [],
+        }
+
+
+def live_append(session_id, frame: str) -> None:
+    """记录一段 SSE 帧，并广播给所有续流订阅者。
+
+    主连接可能已断开（_conn['closed']），此时不再向前端转发，但这里仍完整记录，
+    保证刷新后能回放已产出的全部内容。
+    """
+    if not session_id or not frame:
+        return
+    with _LIVE_LOCK:
+        buf = _LIVE_STREAMS.get(str(session_id))
+        if not buf:
+            return
+        if buf["chars"] < _LIVE_MAX_CHARS:
+            buf["frames"].append(frame)
+            buf["chars"] += len(frame)
+        elif not buf["truncated"]:
+            buf["truncated"] = True
+            buf["frames"].append(
+                "data: " + json.dumps({"type": "status", "text": "（早期输出过长，回放已截断）"},
+                                      ensure_ascii=False) + "\n\n")
+        subs = list(buf["subs"])
+    for q in subs:
+        try:
+            q.put_nowait(frame)
+        except Exception:
+            pass
+
+
+def live_finish(session_id) -> None:
+    """标记该会话本轮生成结束，并通知所有续流订阅者收尾。"""
+    if not session_id:
+        return
+    with _LIVE_LOCK:
+        buf = _LIVE_STREAMS.get(str(session_id))
+        if not buf:
+            return
+        buf["done"] = True
+        buf["finished_at"] = time.time()
+        subs = list(buf["subs"])
+        buf["subs"] = []
+    for q in subs:
+        try:
+            q.put_nowait(None)   # None = 流结束信号
+        except Exception:
+            pass
+
+
+def live_snapshot(session_id) -> Optional[Dict[str, Any]]:
+    """返回该会话当前的输出缓冲快照（frames 为副本）；不存在返回 None。"""
+    if not session_id:
+        return None
+    live_cleanup_expired()
+    with _LIVE_LOCK:
+        buf = _LIVE_STREAMS.get(str(session_id))
+        if not buf:
+            return None
+        return {
+            "user_id": buf["user_id"],
+            "frames": list(buf["frames"]),
+            "done": buf["done"],
+            "started_at": buf["started_at"],
+            "truncated": buf["truncated"],
+        }
+
+
+def live_subscribe(session_id) -> Optional["queue.Queue"]:
+    """订阅该会话的后续输出；会话不在生成中返回 None。"""
+    if not session_id:
+        return None
+    with _LIVE_LOCK:
+        buf = _LIVE_STREAMS.get(str(session_id))
+        if not buf or buf["done"]:
+            return None
+        q: "queue.Queue" = queue.Queue(maxsize=2000)
+        buf["subs"].append(q)
+        return q
+
+
+def live_unsubscribe(session_id, q) -> None:
+    """取消订阅（断开/出错时调用，防队列泄漏）。"""
+    if not session_id or q is None:
+        return
+    with _LIVE_LOCK:
+        buf = _LIVE_STREAMS.get(str(session_id))
+        if not buf:
+            return
+        try:
+            buf["subs"].remove(q)
+        except ValueError:
+            pass
+
+
+def live_active_session_ids(user_id: int) -> List[str]:
+    """该用户当前仍在生成中的会话 id 列表（用于前端重进时判断是否需要续流）。"""
+    live_cleanup_expired()
+    with _LIVE_LOCK:
+        return [sid for sid, buf in _LIVE_STREAMS.items()
+                if buf["user_id"] == user_id and not buf["done"]]
 
 
 def _parse_ppt_gen(text: str) -> Optional[str]:
@@ -2973,9 +3161,14 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
     _conn = {'closed': False}
 
     def _producer():
-        mark_session_running(session_id)
+        mark_session_running(session_id, user_id)
+        # 登记实时输出缓冲：客户端刷新/重进后可回放并续流
+        live_start(session_id, user_id)
         try:
             for chunk in sync_stream_generator():
+                # 先记录再转发：即使连接已断开（_conn['closed']）也要保留输出，
+                # 否则刷新后只能看到空白，直到任务结束落库才可见。
+                live_append(session_id, chunk)
                 if _conn['closed']:
                     continue
                 try:
@@ -2984,13 +3177,16 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                     # 连接侧积压（客户端已断开）：丢弃转发，但继续执行到底
                     pass
         except Exception as e:
+            err_frame = f"data: {json.dumps({'success': False, 'error': str(e), 'session_id': session_id})}\n\n"
+            live_append(session_id, err_frame)
             if not _conn['closed']:
                 try:
-                    _event_q.put(f"data: {json.dumps({'success': False, 'error': str(e), 'session_id': session_id})}\n\n", timeout=1)
+                    _event_q.put(err_frame, timeout=1)
                 except Exception:
                     pass
         finally:
-            mark_session_done(session_id)
+            mark_session_done(session_id, user_id)
+            live_finish(session_id)
             try:
                 _event_q.put(None, timeout=1)
             except Exception:
