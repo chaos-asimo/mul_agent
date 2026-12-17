@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
-"""ReAct 最小循环：Thought(Action) → Observation → 循环直到终答或步数上限。
+"""ReAct 循环：Thought(Action) → Observation → 循环直到**目标达成**。
 
 设计要点：
 - 调用方传入已配置 tools 的 adapter；每轮调用 chat_stream_with_tools()
 - 流式正文直接通过 step_emit 回调转发（虚拟单流）
 - 工具执行结果以 role=tool 消息回灌（结构化结果 + 观察预算裁剪）
-- 终止：无 tool_calls、达到 max_steps、或同一工具连续失败达阈值
+- 终止：无 tool_calls（且验收通过）、或用户在弹窗中叫停
+- 步数用尽只是**检查点**：弹窗询问用户是否续期，不再强制截断任务
 """
 import json
+import os
 import queue
 import threading
 import time
@@ -21,6 +23,9 @@ OBS_TOTAL_LIMIT = 24000
 # 失败升级：同一工具失败 2 次禁用该工具，3 次直接收尾
 TOOL_FAIL_DISABLE = 2
 TOOL_FAIL_FATAL = 3
+# 预算续期粒度：步数用尽时不直接截断，而是弹窗询问是否再给这么多步
+# （用户明确要求：不设硬性上限，靠"无进展熔断 + 人工确认"兜底）
+BUDGET_EXTENSION = 20
 # 计划工具名称：复杂任务强制先规划、计划-执行一致性检查都依赖它
 PLAN_TOOL = "update_plan"
 
@@ -56,6 +61,10 @@ class ReActLoop:
         on_status: Optional[Callable[[str], None]] = None,
         on_confirm: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
         require_plan: bool = False,
+        verify_spec: Optional[Dict[str, Any]] = None,
+        budget_extension: int = BUDGET_EXTENSION,
+        task_message: str = "",
+        intent_tool: Optional[str] = None,
     ):
         self.adapter = adapter
         self.tools = tools
@@ -63,6 +72,26 @@ class ReActLoop:
         self.user_id = user_id
         self.ctx = ctx
         self.max_steps = max_steps
+        # 预算续期：步数用尽是检查点而非终止条件，由用户在弹窗里决定是否继续
+        self.budget_extension = max(1, int(budget_extension or BUDGET_EXTENSION))
+        self.budget_extensions = 0
+        # 确定性验收规则：任务是否真的达成目标，由可验证事实判定而非步数
+        # 支持 {"files": [...], "tools": [...], "text_contains": [...]}
+        self.verify_spec: Dict[str, Any] = dict(verify_spec or {})
+        # 适用条件：when.intent / when.keywords 命中时才启用验收，
+        # 避免"要求跑过 Python 脚本"这类规则误伤纯问答、纯 MCP 查询任务。
+        self._verify_when: Dict[str, Any] = dict(self.verify_spec.get("when") or {})
+        self.task_message = task_message or ""
+        self.intent_tool = intent_tool or ""
+        self._verify_ok: Optional[bool] = None
+        self._verify_detail = ""
+        # 无进展检测：记录最近若干轮的 (工具签名, 结果指纹)，用于识别原地打转
+        self._recent_rounds: List[tuple] = []
+        self._stall_asked = 0
+        # 验收闸门最多纠正几次，避免模型反复"声称完成"导致死循环
+        self._verify_nudges = 0
+        # 成功执行过的工具名（供验收规则判定）
+        self._observed_tools_ok: set = set()
         # 复杂任务：强制先调用 update_plan 再执行其他工具
         self.require_plan = require_plan
         # on_status 回调：把状态文本写入队列，由 run() 生成器消费并 yield 给前端
@@ -129,7 +158,7 @@ class ReActLoop:
         # 模型用过 completed 就以其标记为准；未用过则退化为"执行轮数是否覆盖计划步数"
         if not self._plan_completed_used and self._executed_rounds >= len(steps):
             return False
-        if step + 1 >= self.max_steps:
+        if step + 1 >= getattr(self, "_budget", self.max_steps):
             return False
         return True
 
@@ -290,6 +319,116 @@ class ReActLoop:
 
         return "\n".join(lines) if lines else "（无参数）"
 
+    # ---------------- 目标驱动 / 续期 / 熔断 ----------------
+
+    def _hitl_confirm(self, summary: str, meta: Dict[str, Any], timeout: float = 1800.0):
+        """通用人工确认：yield confirm 事件并阻塞等待回调，return 用户是否同意。
+
+        复用前端已有的确认弹窗与 POST /chat/confirm 回调，无需新增交互通道。
+        """
+        from lobster_mu.agent.hitl import confirm_manager
+        rid = confirm_manager.request()
+        try:
+            yield {
+                "type": "confirm",
+                "request_id": rid,
+                "summary": summary,
+                "meta": meta,
+            }
+            approved = confirm_manager.wait(rid, timeout=timeout)
+        finally:
+            confirm_manager.resolve(rid, False)
+        return approved
+
+    def _verify_applicable(self) -> bool:
+        """验收规则是否适用于本次任务。
+
+        - 未配置 when：始终适用（向后兼容）
+        - when.intent：本次意图工具在列表中即适用
+        - when.keywords：用户原话包含任一关键词即适用
+        都不命中 → 本次任务不做验收（视为不适用，不阻断结束）。
+        """
+        when = self._verify_when
+        if not when:
+            return True
+        intents = [str(x) for x in (when.get("intent") or []) if x]
+        if self.intent_tool and self.intent_tool in intents:
+            return True
+        msg = self.task_message or ""
+        for kw in (when.get("keywords") or []):
+            if kw and str(kw) in msg:
+                return True
+        return False
+
+    def _check_verify(self) -> bool:
+        """按确定性规则判定任务是否真的达成目标，而不是由模型"感觉"完成。
+
+        规则来源（self.verify_spec，全部可选）：
+        - when: 适用条件 {intent: [...], keywords: [...]}，不命中则本条规则不生效
+        - files: 产物文件名列表，必须存在于用户产物目录
+        - tools: 工具名列表，必须成功执行过
+        - text_contains: 关键词列表，必须出现在本轮关键观察里
+
+        无规则或规则不适用时返回 True（不阻断）；有规则且未通过返回 False。
+        """
+        spec = self.verify_spec
+        if not spec:
+            self._verify_ok = None
+            self._verify_detail = ""
+            return False
+
+        if not self._verify_applicable():
+            self._verify_ok = None
+            self._verify_detail = ""
+            return True
+
+        missing: List[str] = []
+
+        for fname in spec.get("files") or []:
+            try:
+                from lobster_mu.paths import files_dir
+                base = files_dir(int(self.user_id))
+                candidate = os.path.join(base, str(fname).lstrip("/\\"))
+                if not os.path.isfile(candidate):
+                    missing.append(f"缺少产物文件 {fname}")
+            except Exception:
+                pass
+
+        for tool in spec.get("tools") or []:
+            if str(tool) not in self._observed_tools_ok:
+                missing.append(f"未成功执行 {tool}")
+
+        blob = "\n".join(self._key_obs)
+        for kw in spec.get("text_contains") or []:
+            if str(kw) and str(kw) not in blob:
+                missing.append(f"结果未包含「{kw}」")
+
+        self._verify_ok = not missing
+        self._verify_detail = "；".join(missing)
+        return self._verify_ok
+
+    def _progress_stalled(self) -> bool:
+        """最近 3 轮工具签名 + 结果指纹完全一致 → 判定原地打转。"""
+        if len(self._recent_rounds) < 3:
+            return False
+        return len(set(self._recent_rounds[-3:])) == 1
+
+    def _budget_summary(self, step: int, budget: int) -> str:
+        lines = [
+            f"任务：已执行 {step} 步（本轮预算 {budget} 步），尚未检测到完成",
+        ]
+        if self._verify_detail:
+            lines.append(f"验收：未通过 —— {self._verify_detail}")
+        elif self.verify_spec:
+            lines.append("验收：未通过")
+        if self._plan:
+            total = len(self._plan.get("steps") or [])
+            done = len(self._plan_completed)
+            if total:
+                lines.append(f"计划：已完成 {done}/{total} 步")
+        lines.append(f"继续将再追加 {self.budget_extension} 步；拒绝则立即整理当前结论")
+        return "\n".join(lines)
+
     def run(self, messages: List[Dict[str, Any]]):
         """生成器：yield {"type":"content"|"status"|"confirm"|"plan"|"done", ...}"""
         from lobster_mu.agent.hitl import confirm_manager
@@ -301,8 +440,26 @@ class ReActLoop:
         consecutive_failures = 0
         session_id = str(self.ctx.get("session_id", ""))
 
-        for step in range(self.max_steps):
-            yield {"type": "status", "text": f"第 {step + 1}/{self.max_steps} 步思考中…"}
+        step = 0
+        budget = max(1, int(self.max_steps))
+        self._budget = budget
+        while True:
+            # 预算检查点：步数用尽只弹窗询问是否续期，绝不直接截断任务
+            if step >= budget:
+                _sum = self._budget_summary(step, budget)
+                approved = yield from self._hitl_confirm(
+                    _sum, {"kind": "budget", "risk": "low",
+                           "step": step, "extension": self.budget_extension})
+                if not approved:
+                    yield {"type": "status", "text": "用户选择结束，正在整理已完成的结论…"}
+                    break
+                budget += self.budget_extension
+                self.budget_extensions += 1
+                self._budget = budget
+                yield {"type": "status",
+                       "text": f"已续期：本轮预算增至 {budget} 步，继续执行…"}
+
+            yield {"type": "status", "text": f"第 {step + 1}/{budget} 步思考中…"}
             # 单步耗时/token 计量（P1：trace 补全）
             _step_t0 = time.time()
             _tok_before = int(self.token_stats.get("total_tokens", 0) or 0)
@@ -313,6 +470,22 @@ class ReActLoop:
                         "或换一种思路/工具，必要时直接用文字回答用户。）\n")
                 working.append({"role": "user", "content": hint})
                 consecutive_failures = 0
+
+            # 无进展熔断：连续 3 轮工具签名与结果完全一致 → 弹窗让人介入
+            if self._progress_stalled():
+                self._stall_asked += 1
+                _s = ("任务：检测到连续 3 轮重复同样的操作且结果没有变化（原地打转）\n"
+                      f"步数：第 {step + 1} 步\n"
+                      "继续将提示模型更换策略；拒绝则立即整理当前结论")
+                _go = yield from self._hitl_confirm(
+                    _s, {"kind": "stall", "risk": "low", "stall": self._stall_asked})
+                if not _go:
+                    yield {"type": "status", "text": "用户选择结束，正在整理已完成的结论…"}
+                    break
+                self._recent_rounds.clear()
+                working.append({"role": "user", "content": (
+                    "（系统提示：检测到你在重复同样的操作且结果没有变化。请换一种思路、"
+                    "换用其他工具或调整参数，不要再重复刚才的调用。）")})
 
             # 计划回灌：仅在本次调用注入，不写入历史，避免上下文无限累积
             call_messages = working
@@ -395,6 +568,19 @@ class ReActLoop:
                         "（系统提示：你制定的计划中仍有步骤未标记完成。若确实都已完成，请直接给出最终回答；"
                         "若还有未完成步骤，请继续执行，或在 update_plan 的 completed 中标记已完成步骤序号。）")})
                     continue
+
+                # 验收闸门：有确定性规则且未通过时，不接受"模型自称完成"，
+                # 让它继续执行（最多纠正 2 次，避免无谓循环）。
+                if self.verify_spec and self._verify_nudges < 2 and not self._check_verify():
+                    self._verify_nudges += 1
+                    if text_so_far.strip():
+                        yield {"type": "reclassify", "from": "content", "to": "thinking"}
+                    yield {"type": "status", "text": f"验收未通过：{self._verify_detail}，继续执行…"}
+                    working.append({"role": "user", "content": (
+                        f"（系统验收未通过：{self._verify_detail}。请继续完成任务，"
+                        "完成后再给出最终回答。）")})
+                    continue
+
                 result.final_text = final_text
                 self._fill_result(result, step + 1)
                 yield {"type": "done", "result": result}
@@ -468,6 +654,7 @@ class ReActLoop:
                 if ok:
                     step_all_failed = False
                     self._tool_fail_counts.pop(name, None)
+                    self._observed_tools_ok.add(name)
                     if name != PLAN_TOOL:
                         round_effective = True
                     # 关键观察摘要：本轮成功后留存，任务结束写入短期记忆
@@ -519,30 +706,57 @@ class ReActLoop:
             if round_effective:
                 self._executed_rounds += 1
 
-            # 失败升级：同一工具连续失败达阈值，停止重试直接收尾
+            # 失败升级：同一工具连续失败达阈值 → 弹窗让人决定，而不是直接终止任务
             if fatal_tool:
-                yield {"type": "status",
-                       "text": f"工具 {fatal_tool} 连续失败 {TOOL_FAIL_FATAL} 次，停止重试，正在整理结论…"}
-                for ev in self._final_summary(working):
-                    if ev.get("type") == "content":
-                        final_text += ev.get("content", "")
-                    yield ev
-                result.final_text = final_text
-                self._fill_result(result, step + 1)
-                yield {"type": "done", "result": result}
-                return
+                _s = (f"工具：{fatal_tool} 已连续失败 {TOOL_FAIL_FATAL} 次\n"
+                      f"步数：第 {step + 1} 步\n"
+                      "继续将重置该工具失败计数并重新尝试（可换参数/换思路）；拒绝则立即整理当前结论")
+                _go = yield from self._hitl_confirm(
+                    _s, {"kind": "tool_fail", "risk": "low", "tool": fatal_tool})
+                if not _go:
+                    yield {"type": "status", "text": "用户选择结束，正在整理已完成的结论…"}
+                    for ev in self._final_summary(working):
+                        if ev.get("type") == "content":
+                            final_text += ev.get("content", "")
+                        yield ev
+                    result.final_text = final_text
+                    self._fill_result(result, step + 1)
+                    yield {"type": "done", "result": result}
+                    return
+                # 用户同意继续：清零失败计数并解除禁用
+                self._tool_fail_counts[fatal_tool] = 0
+                self._disabled_tools.discard(fatal_tool)
+                working.append({"role": "user", "content": (
+                    f"（系统提示：用户已允许继续，但工具 {fatal_tool} 已连续失败多次。"
+                    "请检查参数或换用其他工具，不要重复同样的调用。）")})
 
             consecutive_failures = consecutive_failures + 1 if step_all_failed and observations else 0
 
-        # 步数耗尽：强制做一次不带工具的收尾总结，避免直接把半成品甩给用户
-        yield {"type": "status", "text": "已达到最大步数，正在整理已完成的结论…"}
+            # 记录本轮指纹（工具签名 + 结果指纹），供无进展熔断判定
+            _sig = tuple(sorted(
+                f"{tc.get('name','')}:{hash(str(tc.get('arguments','')))}"
+                for tc in tool_calls))
+            _res = tuple(hash(
+                (getattr(o, "to_observation", lambda: str(o))() or "")[:500]
+            ) for o in observations)
+            self._recent_rounds.append((_sig, _res))
+            if len(self._recent_rounds) > 6:
+                self._recent_rounds.pop(0)
+
+            step += 1
+
+        # 预算被用户拒绝 / 熔断叫停：整理结论
+        yield {"type": "status", "text": "正在整理已完成的结论…"}
         for ev in self._final_summary(working):
             if ev.get("type") == "content":
                 final_text += ev.get("content", "")
             yield ev
-        result.final_text = final_text + "\n\n⚠️ 已达到最大执行步数，结果可能不完整。"
-        result.truncated = True
-        self._fill_result(result, self.max_steps)
+        # 只有"配了验收规则但未通过"才提示不完整；无规则时属于用户主动结束
+        _incomplete = bool(self.verify_spec) and not self._check_verify()
+        result.final_text = final_text + (
+            "\n\n⚠️ 任务在未通过验收的情况下结束，结果可能不完整。" if _incomplete else "")
+        result.truncated = _incomplete
+        self._fill_result(result, step)
         yield {"type": "done", "result": result}
 
     def _drain_progress(self):

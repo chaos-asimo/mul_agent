@@ -29,6 +29,18 @@ _LOOP = re.compile(r"逐个|逐条|逐项|逐一|挨个|依次|循环|遍历|批
 # 循环任务单轮额外加步的上限，避免一个长句把预算抬到无意义的大值
 _LOOP_STEP_CAP = 10
 
+# 续做指令：用户用"继续""接着做"等极短输入承接上一轮未完成的工作。
+# 按字面长度/关键词估算会被判成 simple（2~3 步），但真实工作量是上一轮剩下的
+# 全部步骤，于是每次都在半路被 max_steps 截断——表现为"工具调用经常中断"。
+# 这里给一个预算下限（仍允许其他信号继续抬高），上限由全局 hi 钳制。
+_CONTINUE = re.compile(
+    r"^\s*(继续|接着|接续|接着做|继续做|继续执行|接着执行|接着往下|继续往下|"
+    r"接着干|继续吧|继续下去|按上面|按上述|按刚才|照上面|"
+    r"continue|go on|keep going|resume)",
+    re.IGNORECASE,
+)
+_CONTINUE_STEPS = 12
+
 _INTENT_BONUS: Dict[Optional[str], int] = {
     "script_create": 2,
     "script_execute": 2,
@@ -97,6 +109,9 @@ def estimate_heuristic(message: str, intent_tool: Optional[str] = None) -> int:
     score += _INTENT_BONUS.get(intent_tool, 0)
     if intent_tool is None and _SIMPLE.search(msg):
         score -= 1
+    if _CONTINUE.match(msg.strip()):
+        # 续做指令：预算下限抬高，避免上一轮的大任务被"继续"两个字压成 2~3 步
+        score = max(score, _CONTINUE_STEPS)
     return score
 
 

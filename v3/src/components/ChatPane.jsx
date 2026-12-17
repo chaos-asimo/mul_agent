@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
-import { Send, Paperclip, X, Check, Bot, Image as ImageIcon, BookOpen, ChevronDown, ChevronUp, Download, FileText, FileImage, FileType, ShieldAlert, CheckCircle, XCircle, Loader2, Package, TerminalSquare, Cpu, Puzzle, Wrench } from 'lucide-react'
-import { apiGet, apiPost, apiStream, formatSize } from '../api/client'
+import { Send, Paperclip, X, Check, Bot, Image as ImageIcon, BookOpen, ChevronDown, ChevronUp, Download, FileText, FileImage, FileType, ShieldAlert, CheckCircle, XCircle, Loader2, Package, TerminalSquare, Cpu, Puzzle, Wrench, Mic } from 'lucide-react'
+import { apiGet, apiPost, apiPostBinary, apiStream, formatSize } from '../api/client'
 import { isImageFile, isPdfFile, isOfficeFile, isTextFile, highlightPythonCode } from '../utils/highlight'
 import MarkdownContent from './MarkdownContent'
 import ToolCallCard from './ToolCallCard'
@@ -819,6 +819,22 @@ function ChatPane({
   const pendingRafRef = useRef(null)
   const [pendingConfirm, setPendingConfirm] = useState(null) // {request_id, summary, meta}
   const confirmResolverRef = useRef(null) // 当前视图所显示确认弹窗的 resolver（镜像自对应 entry）
+  // ---- 语音输入（前端采集 16k PCM → 后端本地 sherpa-onnx 离线识别）----
+  // 不用浏览器 Web Speech API：其识别服务在 Google/Azure 云端，国内网络不可用。
+  const voiceSupported = typeof window !== 'undefined'
+    && !!navigator.mediaDevices?.getUserMedia
+    && typeof window.AudioWorkletNode !== 'undefined'
+  const [voiceListening, setVoiceListening] = useState(false)
+  const [voiceTranscribing, setVoiceTranscribing] = useState(false)
+  const [voiceError, setVoiceError] = useState('')
+  const voiceListeningRef = useRef(false)
+  const voiceErrorTimerRef = useRef(null)
+  const audioCtxRef = useRef(null)
+  const voiceStreamRef = useRef(null)
+  const voiceNodeRef = useRef(null)
+  const pcmChunksRef = useRef([]) // 采集到的 Float32 片段
+  const pcmSampleRateRef = useRef(16000)
+  const voiceBaseRef = useRef('') // 开始录音时输入框已有文本（识别结果追加其后）
   // 已勾选"本次会话全部批准执行"的会话集合：键为 session_id，命中后后续高风险工具不再弹窗
   const approveAllSessionsRef = useRef(new Set())
   const [approveAllChecked, setApproveAllChecked] = useState(false) // 当前弹窗的勾选状态
@@ -837,6 +853,184 @@ function ChatPane({
     if (sid) return streamsRef.current[sid] || null
     return pendingEntryRef.current
   }, [])
+
+  // ---------------- 语音输入 ----------------
+  // 说明：前端用 AudioWorklet 直接采集 16kHz 单声道 PCM，POST 给后端本地
+  // sherpa-onnx 模型识别。全程不依赖云服务，也不需要 ffmpeg 转码。
+  const showVoiceError = useCallback((msg) => {
+    setVoiceError(msg)
+    if (voiceErrorTimerRef.current) clearTimeout(voiceErrorTimerRef.current)
+    voiceErrorTimerRef.current = setTimeout(() => setVoiceError(''), 5000)
+  }, [])
+
+  // 采集链路统一释放（不发起识别请求）
+  const teardownVoice = useCallback(() => {
+    voiceListeningRef.current = false
+    setVoiceListening(false)
+    const node = voiceNodeRef.current
+    voiceNodeRef.current = null
+    if (node) {
+      try { node.port.onmessage = null } catch { /* ignore */ }
+      try { node.disconnect() } catch { /* ignore */ }
+    }
+    const stream = voiceStreamRef.current
+    voiceStreamRef.current = null
+    if (stream) {
+      try { stream.getTracks().forEach((t) => t.stop()) } catch { /* ignore */ }
+    }
+    const ctx = audioCtxRef.current
+    audioCtxRef.current = null
+    if (ctx && ctx.state !== 'closed') {
+      try { ctx.close() } catch { /* ignore */ }
+    }
+  }, [])
+
+  const startVoice = useCallback(async () => {
+    if (!voiceSupported) {
+      showVoiceError('当前浏览器不支持录音（需 Chrome / Edge 等现代浏览器）')
+      return
+    }
+    // 输入框已有内容时，识别结果接在其后，避免覆盖
+    const base = inputValue
+    voiceBaseRef.current = base ? (/\s$/.test(base) ? base : `${base} `) : ''
+    pcmChunksRef.current = []
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      })
+      voiceStreamRef.current = stream
+
+      const Ctx = window.AudioContext || window.webkitAudioContext
+      const ctx = new Ctx({ sampleRate: 16000 })
+      audioCtxRef.current = ctx
+      pcmSampleRateRef.current = ctx.sampleRate
+      if (ctx.state === 'suspended') await ctx.resume()
+
+      // 内联 worklet：把每个渲染帧的 PCM 片段回传主线程
+      const code = `class PCMCollector extends AudioWorkletProcessor {
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0]
+    if (ch) this.port.postMessage(ch.slice(0))
+    return true
+  }
+}
+registerProcessor('pcm-collector', PCMCollector)`
+      const blobUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }))
+      try {
+        await ctx.audioWorklet.addModule(blobUrl)
+      } finally {
+        URL.revokeObjectURL(blobUrl)
+      }
+
+      const node = new AudioWorkletNode(ctx, 'pcm-collector')
+      node.port.onmessage = (e) => {
+        if (e.data?.length) pcmChunksRef.current.push(e.data)
+      }
+      const source = ctx.createMediaStreamSource(stream)
+      // 必须接入 destination 才会被驱动渲染；用 0 增益静音，避免回授啸叫
+      const mute = ctx.createGain()
+      mute.gain.value = 0
+      source.connect(node)
+      node.connect(mute)
+      mute.connect(ctx.destination)
+      voiceNodeRef.current = node
+
+      voiceListeningRef.current = true
+      setVoiceListening(true)
+      setVoiceError('')
+    } catch (e) {
+      teardownVoice()
+      const name = e?.name || ''
+      if (name === 'NotAllowedError') {
+        showVoiceError('麦克风权限被拒绝，请在浏览器地址栏允许麦克风访问')
+      } else if (name === 'NotFoundError') {
+        showVoiceError('未检测到麦克风设备')
+      } else {
+        showVoiceError(`无法启动录音：${e?.message || e}`)
+      }
+    }
+  }, [inputValue, showVoiceError, teardownVoice, voiceSupported])
+
+  const stopVoice = useCallback(async () => {
+    if (!voiceListeningRef.current) return
+    const chunks = pcmChunksRef.current
+    pcmChunksRef.current = []
+    const sampleRate = pcmSampleRateRef.current
+    const base = voiceBaseRef.current
+    voiceBaseRef.current = ''
+    teardownVoice()
+
+    // 合并 Float32 片段
+    let total = 0
+    for (const c of chunks) total += c.length
+    if (total < sampleRate * 0.3) {
+      showVoiceError('说话时间太短，请重试')
+      return
+    }
+    const merged = new Float32Array(total)
+    let offset = 0
+    for (const c of chunks) { merged.set(c, offset); offset += c.length }
+
+    // 设备采样率可能不是 16k（如 44.1k/48k），线性重采样到 16k
+    const target = 16000
+    let pcm = merged
+    if (sampleRate !== target) {
+      const ratio = sampleRate / target
+      const outLen = Math.max(1, Math.round(merged.length / ratio))
+      const resampled = new Float32Array(outLen)
+      for (let i = 0; i < outLen; i += 1) {
+        const pos = i * ratio
+        const i0 = Math.floor(pos)
+        const i1 = Math.min(i0 + 1, merged.length - 1)
+        const frac = pos - i0
+        resampled[i] = merged[i0] * (1 - frac) + merged[i1] * frac
+      }
+      pcm = resampled
+    }
+
+    // Float32 → Int16（后端按 16bit PCM 解析）
+    const pcm16 = new Int16Array(pcm.length)
+    for (let i = 0; i < pcm.length; i += 1) {
+      const s = Math.max(-1, Math.min(1, pcm[i]))
+      pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff
+    }
+
+    setVoiceTranscribing(true)
+    try {
+      const result = await apiPostBinary('/asr/transcribe?sample_rate=16000', pcm16.buffer)
+      const text = (result?.text || '').trim()
+      if (!text) {
+        showVoiceError('没有识别出内容，请靠近麦克风重试')
+        return
+      }
+      setInputValue(`${base}${text}`)
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current
+        if (ta) {
+          ta.focus()
+          const end = ta.value.length
+          ta.setSelectionRange(end, end)
+        }
+      })
+    } catch (e) {
+      showVoiceError(e?.message || '语音识别失败，请重试')
+    } finally {
+      setVoiceTranscribing(false)
+    }
+  }, [showVoiceError, teardownVoice])
+
+  const toggleVoice = useCallback(() => {
+    if (voiceTranscribing) return
+    if (voiceListeningRef.current) stopVoice()
+    else startVoice()
+  }, [startVoice, stopVoice, voiceTranscribing])
+
+  // 组件卸载时释放麦克风，避免录音设备被长期占用
+  useEffect(() => () => {
+    if (voiceErrorTimerRef.current) clearTimeout(voiceErrorTimerRef.current)
+    teardownVoice()
+  }, [teardownVoice])
 
   // 通知父组件：正在执行任务的会话集合（会话列表据此显示执行态标识）
   const streamsNotifyRef = useRef(onStreamsChange)
@@ -1362,6 +1556,13 @@ function ChatPane({
     const curEntry = entryForView()
     if ((!message && pendingFiles.length === 0 && pendingImages.length === 0) || (curEntry && !curEntry.done)) return
 
+    // 发送时丢弃进行中的录音，避免识别结果写回已提交的输入框
+    if (voiceListeningRef.current) {
+      pcmChunksRef.current = []
+      voiceBaseRef.current = ''
+      teardownVoice()
+    }
+
     // 记住当前正在处理的用户消息，用于挑选应景的等待提示语
     setCurrentUserQuery(message || (pendingFiles.length > 0 ? `上传了 ${pendingFiles.length} 个文件` : ''))
 
@@ -1484,7 +1685,8 @@ function ChatPane({
               // 中等/高风险工具需要用户确认：弹窗并等待用户选择
               const sid = data.session_id || entry.sid
               // 已勾选"本次会话全部批准执行"：直接放行，不弹窗
-              if (approveAllSessionsRef.current.has(sid)) {
+              // 注意：预算续期/熔断等流程控制类确认（meta.kind）必须人工决策，不能被放行
+              if (!data.meta?.kind && approveAllSessionsRef.current.has(sid)) {
                 try {
                   await apiPost('/chat/confirm', { request_id: data.request_id, approved: true })
                 } catch (e) {
@@ -1846,22 +2048,59 @@ function ChatPane({
               </div>
             </div>
 
-            <button
-              onClick={isSending ? stopMessage : sendMessage}
-              title={isSending ? '停止生成' : '发送'}
-              className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-all ${
-                isSending
-                  ? 't-bg-danger t-hover-danger text-white'
-                  : 't-bg-accent t-hover-accent text-white disabled:opacity-40 disabled:cursor-not-allowed'
-              }`}
-              disabled={!isSending && !inputValue.trim()}
-            >
-              {isSending ? (
-                <X className="w-4 h-4" />
-              ) : (
-                <Send className="w-4 h-4" />
-              )}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {/* 语音输入：录音后由后端本地模型离线识别，结果写入输入框（发送左侧） */}
+              <div className="relative">
+                {voiceError && (
+                  <div className="absolute bottom-full right-0 mb-2 px-2.5 py-1.5 rounded-lg text-[11px] leading-tight t-bg-card t-text-2 border t-border-strong shadow-lg z-30 max-w-[220px]">
+                    {voiceError}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={toggleVoice}
+                  title={
+                    !voiceSupported
+                      ? '当前浏览器不支持录音（请用 Chrome / Edge）'
+                      : voiceTranscribing
+                        ? '正在识别…'
+                        : voiceListening
+                          ? '正在录音，点击结束并识别'
+                          : '语音输入'
+                  }
+                  aria-label={voiceListening ? '结束录音并识别' : '语音输入'}
+                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-all ${
+                    voiceListening
+                      ? 't-bg-danger text-white animate-pulse'
+                      : 't-text-muted t-hover-card'
+                  } ${voiceSupported ? '' : 'opacity-40 cursor-not-allowed'}`}
+                  disabled={!voiceSupported || voiceTranscribing}
+                >
+                  {voiceTranscribing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Mic className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
+
+              <button
+                onClick={isSending ? stopMessage : sendMessage}
+                title={isSending ? '停止生成' : '发送'}
+                className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-all ${
+                  isSending
+                    ? 't-bg-danger t-hover-danger text-white'
+                    : 't-bg-accent t-hover-accent text-white disabled:opacity-40 disabled:cursor-not-allowed'
+                }`}
+                disabled={!isSending && !inputValue.trim()}
+              >
+                {isSending ? (
+                  <X className="w-4 h-4" />
+                ) : (
+                  <Send className="w-4 h-4" />
+                )}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1898,10 +2137,18 @@ function ChatPane({
               </div>
               <div className="flex-1 min-w-0">
                 <h3 className="text-sm font-semibold t-text truncate">
-                  {pendingConfirm.meta?.tool || '工具执行'}
+                  {pendingConfirm.meta?.kind === 'budget'
+                    ? '任务继续执行？'
+                    : pendingConfirm.meta?.kind === 'stall'
+                      ? '检测到原地打转'
+                      : pendingConfirm.meta?.kind === 'tool_fail'
+                        ? '工具连续失败'
+                        : (pendingConfirm.meta?.tool || '工具执行')}
                 </h3>
                 <p className="text-[11px] t-text-faint mt-0.5">
-                  需要你的确认后才能继续
+                  {pendingConfirm.meta?.kind
+                    ? '选择继续或结束当前任务'
+                    : '需要你的确认后才能继续'}
                 </p>
               </div>
               <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium shrink-0 ${
@@ -1910,7 +2157,9 @@ function ChatPane({
                   : 't-bg-accent-soft t-text-accent'
               }`}>
                 <ShieldAlert className="w-3 h-3" />
-                {pendingConfirm.meta?.risk === 'high' ? '高风险' : '中风险'}
+                {pendingConfirm.meta?.kind
+                  ? '流程控制'
+                  : (pendingConfirm.meta?.risk === 'high' ? '高风险' : '中风险')}
               </span>
             </div>
 
@@ -1933,22 +2182,28 @@ function ChatPane({
 
             {/* 底部按钮区 */}
             <div className="px-5 py-3 border-t t-border flex items-center justify-between gap-3">
-              <label className="flex items-center gap-2 cursor-pointer select-none min-w-0">
-                <input
-                  type="checkbox"
-                  checked={approveAllChecked}
-                  onChange={(e) => setApproveAllChecked(e.target.checked)}
-                  className="w-4 h-4 rounded border-2 t-border-strong accent-current text-t-accent cursor-pointer"
-                />
-                <span className="text-[11px] t-text-faint whitespace-nowrap">本次会话全部批准执行</span>
-              </label>
+              {pendingConfirm.meta?.kind ? (
+                <span className="text-[11px] t-text-faint">
+                  结束会保留当前已完成的内容
+                </span>
+              ) : (
+                <label className="flex items-center gap-2 cursor-pointer select-none min-w-0">
+                  <input
+                    type="checkbox"
+                    checked={approveAllChecked}
+                    onChange={(e) => setApproveAllChecked(e.target.checked)}
+                    className="w-4 h-4 rounded border-2 t-border-strong accent-current text-t-accent cursor-pointer"
+                  />
+                  <span className="text-[11px] t-text-faint whitespace-nowrap">本次会话全部批准执行</span>
+                </label>
+              )}
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   onClick={() => confirmResolverRef.current?.(false)}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs rounded-lg border t-border-strong t-text-2 t-hover-card transition-colors"
                 >
                   <XCircle className="w-3.5 h-3.5" />
-                  拒绝
+                  {pendingConfirm.meta?.kind ? '结束并总结' : '拒绝'}
                 </button>
                 <button
                   onClick={() => {
@@ -1964,7 +2219,7 @@ function ChatPane({
                   }`}
                 >
                   <CheckCircle className="w-3.5 h-3.5" />
-                  批准执行
+                  {pendingConfirm.meta?.kind ? '继续执行' : '批准执行'}
                 </button>
               </div>
             </div>

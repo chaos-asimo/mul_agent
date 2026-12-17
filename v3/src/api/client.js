@@ -89,6 +89,16 @@ export async function apiPost(path, body) {
   return response.json()
 }
 
+/** POST 原始二进制（如语音识别上传的 PCM），返回 JSON */
+export async function apiPostBinary(path, data) {
+  const response = await request(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: data,
+  })
+  return response.json()
+}
+
 export async function apiPut(path, body) {
   const response = await request(path, {
     method: 'PUT',

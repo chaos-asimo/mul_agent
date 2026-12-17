@@ -2270,8 +2270,30 @@ def chat_stream_response(user_id: int, request: ChatStreamRequest,
                     # 复杂任务强制先规划：由复杂度分类 + 步骤词/实体数启发式决定
                     _require_plan = requires_planning(
                         request.message, _budget_meta.get("complexity"))
+                    # 验收规则（可配置）：让"任务是否完成"由可验证事实判定，
+                    # 而不是靠步数截断或模型自称完成。
+                    # 支持 when 适用条件，避免规则误伤不相干的任务，例如：
+                    # {"when": {"intent": ["script_create"], "keywords": ["脚本"]},
+                    #  "tools": ["run_python_script"]}
+                    _verify_spec = {}
+                    try:
+                        _raw_spec = (db_get_config("agent_verify_spec", "") or "").strip()
+                        if _raw_spec:
+                            import json as _json
+                            _parsed = _json.loads(_raw_spec)
+                            if isinstance(_parsed, dict):
+                                _verify_spec = _parsed
+                    except Exception as _e:
+                        print(f"[verify_spec] 配置解析失败，已忽略: {_e}")
+                    try:
+                        _ext = int(db_get_config("agent_budget_extension", "20") or "20")
+                    except Exception:
+                        _ext = 20
                     loop = ReActLoop(adapter, tool_schemas, TOOL_REGISTRY, user_id, ctx_local,
-                                     max_steps=max_steps, require_plan=_require_plan)
+                                     max_steps=max_steps, require_plan=_require_plan,
+                                     verify_spec=_verify_spec, budget_extension=_ext,
+                                     task_message=request.message or "",
+                                     intent_tool=_intent_tool)
 
                     # 标记模式的说明仍留在 system prompt 中，这里追加最高优先级指令消解冲突
                     _react_directive = REACT_TOOL_DIRECTIVE

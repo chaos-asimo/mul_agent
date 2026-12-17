@@ -170,6 +170,14 @@ async def lifespan(app: FastAPI):
         logger.warning("Knowledge embedding model warmup gave up after 3 attempts (will auto-load on first chat)")
     _threading.Thread(target=_kb_warmup, daemon=True).start()
 
+    # 语音识别（sherpa-onnx 离线模型）：后台预热，首次使用无需等待下载
+    try:
+        from lobster_mu import asr as _asr
+        _asr.warmup_async()
+        logger.info("ASR (sherpa-onnx paraformer) warmup started in background")
+    except Exception as e:
+        logger.warning(f"ASR warmup skipped: {e}")
+
     # Chroma 向量索引增量同步：把存量「文档引用 × 分块」补齐到 HNSW 索引（幂等，只依赖 SQLite）
     def _kb_index_sync():
         try:

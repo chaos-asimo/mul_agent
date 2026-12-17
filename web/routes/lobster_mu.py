@@ -2953,6 +2953,39 @@ async def health_check():
     return {"ok": True, "ts": int(_health_t.time())}
 
 
+# ---- 本地离线语音识别（sherpa-onnx + Paraformer，不依赖任何云 API）----
+@router.get("/asr/status")
+async def asr_status(user: dict = Depends(get_mu_user)):
+    """查询语音识别模型状态（是否已下载/加载中/出错）。"""
+    from lobster_mu import asr as _asr
+    return _asr.status()
+
+
+@router.post("/asr/transcribe")
+async def asr_transcribe(
+    request: Request,
+    sample_rate: int = 16000,
+    user: dict = Depends(get_mu_user),
+):
+    """识别前端采集的 16bit 单声道 PCM（原始二进制 body）。
+
+    首次调用会触发模型下载（约 220MB），耗时较长；服务启动时已后台预热，
+    正常情况下用户点击时模型已就绪。
+    """
+    from lobster_mu import asr as _asr
+
+    pcm = await request.body()
+    if not pcm:
+        raise HTTPException(status_code=400, detail="音频为空")
+    if len(pcm) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="音频过长，请分段识别")
+    try:
+        text = await asyncio.to_thread(_asr.transcribe_pcm16, pcm, sample_rate)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"语音识别不可用: {e}")
+    return {"text": text}
+
+
 # ---- 运行监控（管理员）----
 import psutil as _psutil
 import os as _os

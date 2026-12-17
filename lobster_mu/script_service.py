@@ -64,6 +64,12 @@ IMPORT_TO_PIP = {
     'socks': 'PySocks',
     'fontTools': 'fonttools',
     'Levenshtein': 'python-Levenshtein',
+    # 数据库驱动：源码包需要 pg_config/gcc 等编译工具，沙箱镜像里没有，
+    # 必须用预编译 wheel 版本，否则 pip 会在构建元数据阶段直接失败。
+    'psycopg2': 'psycopg2-binary',
+    'MySQLdb': 'mysqlclient',
+    'pymysql': 'PyMySQL',
+    'pymssql': 'pymssql',
 }
 
 # 依赖安装状态（每用户独立）：{user_id: state_dict}
@@ -798,6 +804,25 @@ def get_pip_package_name(import_name: str) -> str:
     return IMPORT_TO_PIP.get(import_name, import_name)
 
 
+def _pip_error_tail(out: str, limit: int = 240) -> str:
+    """从 pip 输出里提取最能说明问题的几行，供前端/提示直接展示。
+
+    优先取含 ERROR/error 的行（如 "Could not find a version"、
+    "error: subprocess-exited-with-error"、"pg_config: not found"），
+    没有则退化为最后几行非空输出。
+    """
+    text = (out or "").strip()
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    hits = [ln for ln in lines if "error" in ln.lower() or "失败" in ln]
+    picked = hits[-3:] if hits else lines[-3:]
+    tail = " | ".join(picked)
+    return tail[:limit]
+
+
 def detect_missing_dependencies(code: str) -> List[str]:
     """检测脚本中缺失的第三方依赖"""
     # packages 追加到 sys.path 末尾（补充而非覆盖系统包，避免用户不兼容包顶掉系统包）
@@ -899,13 +924,27 @@ def _install_to_packages_dir(user_id: int, package_name: str, on_output=None) ->
             # 只有“沙箱模式+docker 真实可用”时才禁止回退主容器；
             # 本地开发（无 docker CLI）仍允许回退，否则连本地执行都装不上包
             sandbox_docker = bool(_sb._CFG.enabled and _sb._CFG.mode == "docker" and shutil.which("docker"))
+            # 关键：还要看“这个用户实际用什么执行器”。admin + admin_mode=direct
+            # 走 LocalExecutor（本机直通执行），此时把包装进沙箱镜像的 /packages
+            # 是错的——既可能因镜像不存在而失败，也可能装出与本机 ABI 不符的二进制。
+            if sandbox_docker:
+                try:
+                    _exec = _sb.get_executor(int(user_id or 0))
+                    sandbox_docker = isinstance(_exec, _sb.DockerExecutor)
+                except Exception:
+                    sandbox_docker = True
         except Exception:
             pass
         try:
             from lobster_mu import sandbox
-            ok, out = sandbox.install_dependency_in_sandbox(
-                package_name, on_output=on_output
-            )
+            if sandbox_docker:
+                ok, out = sandbox.install_dependency_in_sandbox(
+                    package_name, on_output=on_output
+                )
+            else:
+                # 本机直通执行（本地 admin / 无沙箱）：不必也不应装进沙箱镜像，
+                # 直接落到主环境的 packages/，与本机 python 的 ABI 一致
+                ok, out = False, "[本机直通执行] 跳过沙箱安装，改用主环境 pip"
             state['output'] = out or ''
             if ok:
                 state['success'] = True
@@ -924,9 +963,11 @@ def _install_to_packages_dir(user_id: int, package_name: str, on_output=None) ->
                 }
             if sandbox_docker:
                 # 沙箱模式下的安装失败必须如实上报客户端，不再回退主容器
+                tail = _pip_error_tail(out)
                 return {
                     'success': False,
-                    'message': f'包 {package_name} 在沙箱内安装失败',
+                    'message': f'包 {package_name} 在沙箱内安装失败：{tail}' if tail
+                               else f'包 {package_name} 在沙箱内安装失败',
                     'output': out or '未知错误'
                 }
             state['output'] = (out or '') + '\n[回退] 沙箱安装不可用，改用主容器安装...'
